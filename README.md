@@ -79,6 +79,10 @@ These are places where I don't know that the crate is right.
 - **The no-drive STATUS value.** The source takes `$7F` from WinUAE's and
   FS-UAE's IDE controllers, which are implementations, not measurements of
   hardware. I have not checked it against a real A600 or A1200.
+- **What an empty PCMCIA slot reads.** The module documentation says `$FF`;
+  a test pins reads outside Gayle's address filter to 0. I don't know which
+  a real machine returns, or whether the two describe the same addresses.
+  ([emu198x#2664](https://github.com/emu198x/emu198x/issues/2664))
 
 ## Not modelled
 
