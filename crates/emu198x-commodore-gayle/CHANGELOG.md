@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.2...emu198x-commodore-gayle-v0.1.3) - 2026-12-22
+
+### Added
+
+- Serve read-only ATA images through Gayle
+
+### Fixed
+
+- Present ATA words on the Amiga data lanes
+- Answer the A1200 Kickstart Gayle ID probe
+
 ## [0.1.2](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.1...emu198x-commodore-gayle-v0.1.2) - 2026-12-22
 
 ### Added
