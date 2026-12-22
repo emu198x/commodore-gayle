@@ -53,11 +53,15 @@ let gayle = Gayle::new();
 assert_eq!(gayle.read(0x00DA_001C), 0x7F);
 ```
 
-Call `attach_read_only_ide` with the image bytes and matching CHS geometry.
-Route CPU reads through `read_bus` and `read_bus_word`, and call `service_ide`
-from the board clock to complete pending operations and sample the IRQ. A saved
-state omits the attached image and task file, so a host should reject saved-state
-operations while the drive is mounted.
+Call `attach_read_only_ide` or `attach_writable_ide` with the image bytes and
+matching CHS geometry. Writable drives keep completed ATA writes in memory.
+`export_writable_ide` returns the raw image once no write is in flight.
+
+Route CPU reads through `read_bus` and `read_bus_word`, writes through `write`
+and `write_word`, and call `service_ide` from the board clock. To persist a
+mounted drive in a board save state, capture `ide_state` alongside
+`register_state` and restore both. Gayle's existing serialized control state
+has its original layout.
 
 The [API documentation](https://docs.rs/emu198x-commodore-gayle) is on
 docs.rs.
@@ -70,7 +74,7 @@ The crate has no `tests/` directory. Its tests are unit tests in
 | Area | Checked against |
 |---|---|
 | Control-register reset values and write behaviour, no-drive IDE reads and writes, the address filter, and the diagnostic snapshot | The tests' own expectations. No outside source is named. |
-| ATA task file, PIO reads, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and the A1200 register decode in WinUAE |
+| ATA task file, PIO reads and writes, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and the A1200 register decode in WinUAE |
 | A1200 Gayle ID shift and reset | A1200 Kickstart 3.1 probe at `$DE1000` and WinUAE’s `gayle2_read` |
 | PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
 | PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |

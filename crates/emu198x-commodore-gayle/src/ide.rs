@@ -1,4 +1,4 @@
-//! Single-device ATA PIO read transport. The task file and command behavior
+//! Single-device ATA PIO transport. The task file and command behavior
 //! follow T13/1153D, ATA/ATAPI-4 draft revision 18 (1998), §§7–9.
 
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub(crate) const STATUS: u32 = 7;
 const CONTROL: u32 = 0x406;
 
 /// Geometry must describe the complete raw image in 512-byte sectors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdeGeometry {
     /// Number of cylinders.
     pub cylinders: u16,
@@ -43,7 +43,7 @@ impl std::fmt::Display for InvalidIdeImage {
 
 impl std::error::Error for InvalidIdeImage {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 enum Transfer {
     Identify {
         word: usize,
@@ -54,18 +54,40 @@ enum Transfer {
         sectors_in_block: u8,
         block_size: u8,
     },
+    Write(WriteBlock),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct WriteBlock {
+    lba: usize,
+    remaining: u16,
+    block_size: u8,
+    bytes: Vec<u8>,
+}
+
+impl WriteBlock {
+    fn sectors(&self) -> u16 {
+        self.remaining.min(u16::from(self.block_size))
+    }
+
+    fn byte_count(&self) -> usize {
+        usize::from(self.sectors()) * SECTOR_BYTES
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum Pending {
     Command(u8),
     NextBlock,
     Reset,
+    CommitWrite,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Ide {
+    #[serde(with = "image_bytes")]
     image: Arc<[u8]>,
+    writable: bool,
     geometry: IdeGeometry,
     heads: u8,
     sectors: u8,
@@ -82,19 +104,17 @@ pub(crate) struct Ide {
 }
 
 impl Ide {
-    pub(crate) fn new(bytes: Vec<u8>, geometry: IdeGeometry) -> Result<Self, InvalidIdeImage> {
-        let sector_count = usize::from(geometry.cylinders)
-            * usize::from(geometry.heads)
-            * usize::from(geometry.sectors);
-        if sector_count == 0
-            || !(1..=16).contains(&geometry.heads)
-            || !(1..=63).contains(&geometry.sectors)
-            || sector_count.checked_mul(SECTOR_BYTES) != Some(bytes.len())
-        {
+    pub(crate) fn new(
+        bytes: Vec<u8>,
+        geometry: IdeGeometry,
+        writable: bool,
+    ) -> Result<Self, InvalidIdeImage> {
+        if !valid_image(geometry, bytes.len()) {
             return Err(InvalidIdeImage);
         }
         Ok(Self {
             image: bytes.into(),
+            writable,
             geometry,
             heads: geometry.heads,
             sectors: geometry.sectors,
@@ -125,6 +145,9 @@ impl Ide {
     pub(crate) const fn position(&self) -> Option<u64> {
         match self.transfer {
             Some(Transfer::Read { offset, .. }) => Some(offset as u64),
+            Some(Transfer::Write(ref block)) => {
+                Some((block.lba * SECTOR_BYTES + block.bytes.len()) as u64)
+            }
             _ => None,
         }
     }
@@ -197,6 +220,7 @@ impl Ide {
                 self.interrupt = true;
             }
             Some(Pending::Reset) => self.reset(),
+            Some(Pending::CommitWrite) => self.commit_write(),
             None => {}
         }
     }
@@ -246,7 +270,9 @@ impl Ide {
             }
             0x20 | 0x21 => self.start_read(1),
             0xc4 if self.multiple != 0 => self.start_read(self.multiple),
-            // This includes every data-out command. No DRQ and no media mutation.
+            0x30 | 0x31 if self.writable => self.start_write(1),
+            0xc5 if self.writable && self.multiple != 0 => self.start_write(self.multiple),
+            0xe7 if self.writable => {} // Completed blocks already reside in the image.
             _ => self.fail(ABRT),
         }
     }
@@ -286,20 +312,22 @@ impl Ide {
         self.address = address;
     }
 
-    fn start_read(&mut self, block_size: u8) {
+    fn transfer_range(&self) -> Option<(usize, u16)> {
         let remaining = if self.count == 0 {
             256
         } else {
             u16::from(self.count)
         };
-        let Some(lba) = self.lba() else {
+        let lba = self.lba()?;
+        (lba + usize::from(remaining) <= self.image.len() / SECTOR_BYTES)
+            .then_some((lba, remaining))
+    }
+
+    fn start_read(&mut self, block_size: u8) {
+        let Some((lba, remaining)) = self.transfer_range() else {
             self.fail(IDNF);
             return;
         };
-        if lba + usize::from(remaining) > self.image.len() / SECTOR_BYTES {
-            self.fail(IDNF);
-            return;
-        }
         self.transfer = Some(Transfer::Read {
             offset: lba * SECTOR_BYTES,
             remaining,
@@ -316,7 +344,7 @@ impl Ide {
         match self.transfer {
             // Byte-addressable data is available only through the 16-bit port.
             Some(Transfer::Identify { word }) => self.identity_word(word).swap_bytes(),
-            Some(Transfer::Read { .. }) | None => 0xffff,
+            Some(Transfer::Read { .. } | Transfer::Write(_)) | None => 0xffff,
         }
     }
 
@@ -337,7 +365,10 @@ impl Ide {
         if self.status & DRQ == 0 || self.device & DEVICE_1 != 0 {
             return value;
         }
-        self.transfer = match self.transfer {
+        if matches!(self.transfer, Some(Transfer::Write(_))) {
+            return value;
+        }
+        self.transfer = match self.transfer.take() {
             Some(Transfer::Identify { word }) if word < 255 => {
                 Some(Transfer::Identify { word: word + 1 })
             }
@@ -379,6 +410,119 @@ impl Ide {
         value
     }
 
+    fn start_write(&mut self, block_size: u8) {
+        let Some((lba, remaining)) = self.transfer_range() else {
+            self.fail(IDNF);
+            return;
+        };
+        self.transfer = Some(Transfer::Write(WriteBlock {
+            lba,
+            remaining,
+            block_size,
+            bytes: Vec::with_capacity(usize::from(block_size) * SECTOR_BYTES),
+        }));
+        // ATA/ATAPI-4 §9.8 Figure 13: the host polls for the first data-out
+        // block. Later blocks and completion assert INTRQ.
+        self.interrupt = false;
+        self.status = READY | DRQ;
+    }
+
+    pub(crate) fn write_word(&mut self, value: u16) {
+        if self.status & DRQ == 0 || self.device & DEVICE_1 != 0 {
+            return;
+        }
+        let Some(Transfer::Write(block)) = &mut self.transfer else {
+            return;
+        };
+        // The upper Amiga data byte is the first byte of a raw disk sector.
+        block.bytes.extend_from_slice(&value.to_be_bytes());
+        if block.bytes.len() == block.byte_count() {
+            self.status = BSY;
+            self.pending = Some(Pending::CommitWrite);
+        }
+    }
+
+    fn commit_write(&mut self) {
+        let Some(Transfer::Write(mut block)) = self.transfer.take() else {
+            return;
+        };
+        let start = block.lba * SECTOR_BYTES;
+        Arc::make_mut(&mut self.image)[start..start + block.bytes.len()]
+            .copy_from_slice(&block.bytes);
+        let sectors = block.sectors();
+        block.remaining -= sectors;
+        self.count = block.remaining as u8;
+        self.status = READY;
+        self.interrupt = true;
+        if block.remaining != 0 {
+            block.lba += usize::from(sectors);
+            self.set_lba(block.lba);
+            block.bytes.clear();
+            self.transfer = Some(Transfer::Write(block));
+            self.status |= DRQ;
+        }
+    }
+
+    pub(crate) fn export(&self) -> Option<&[u8]> {
+        if !self.writable
+            || matches!(self.transfer, Some(Transfer::Write(_)))
+            || matches!(self.pending, Some(Pending::Command(0x30 | 0x31 | 0xc5)))
+        {
+            return None;
+        }
+        Some(&self.image)
+    }
+
+    pub(crate) const fn geometry(&self) -> IdeGeometry {
+        self.geometry
+    }
+
+    pub(crate) fn valid_snapshot(&self) -> bool {
+        if !valid_image(self.geometry, self.image.len())
+            || !(1..=16).contains(&self.heads)
+            || !(1..=63).contains(&self.sectors)
+            || (self.multiple != 0
+                && (self.multiple > MAX_MULTIPLE || !self.multiple.is_power_of_two()))
+        {
+            return false;
+        }
+        let sectors = self.image.len() / SECTOR_BYTES;
+        let committing = matches!(self.pending, Some(Pending::CommitWrite));
+        match &self.transfer {
+            Some(Transfer::Identify { word }) => *word < 256 && !committing,
+            Some(Transfer::Read {
+                offset,
+                remaining,
+                sectors_in_block,
+                block_size,
+            }) => {
+                *offset < self.image.len()
+                    && offset.is_multiple_of(2)
+                    && (1..=256).contains(remaining)
+                    && usize::from(*remaining) <= sectors - offset / SECTOR_BYTES
+                    && (1..=MAX_MULTIPLE).contains(block_size)
+                    && (1..=*block_size).contains(sectors_in_block)
+                    && !committing
+            }
+            Some(Transfer::Write(block)) => {
+                self.writable
+                    && (1..=256).contains(&block.remaining)
+                    && block
+                        .lba
+                        .checked_add(usize::from(block.remaining))
+                        .is_some_and(|end| end <= sectors)
+                    && (1..=MAX_MULTIPLE).contains(&block.block_size)
+                    && block.bytes.len().is_multiple_of(2)
+                    && if committing {
+                        self.status == BSY && block.bytes.len() == block.byte_count()
+                    } else {
+                        self.status == READY | DRQ && block.bytes.len() < block.byte_count()
+                    }
+            }
+            None => !committing,
+        }
+    }
+
     const fn identity_word(&self, word: usize) -> u16 {
         let total = self.len() / SECTOR_BYTES as u64;
         let cylinders = total / ((self.heads as u64) * (self.sectors as u64));
@@ -410,6 +554,33 @@ impl Ide {
             61 => (total >> 16) as u16,
             _ => 0,
         }
+    }
+}
+
+fn valid_image(geometry: IdeGeometry, len: usize) -> bool {
+    geometry.cylinders != 0
+        && (1..=16).contains(&geometry.heads)
+        && (1..=63).contains(&geometry.sectors)
+        && (usize::from(geometry.cylinders)
+            * usize::from(geometry.heads)
+            * usize::from(geometry.sectors))
+        .checked_mul(SECTOR_BYTES)
+            == Some(len)
+}
+
+mod image_bytes {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<[u8]>, D::Error> {
+        Vec::<u8>::deserialize(deserializer).map(Into::into)
     }
 }
 
@@ -573,6 +744,169 @@ mod tests {
         gayle.write(STATUS, 0x20);
         gayle.service_ide();
         assert_eq!(gayle.read_bus_word(DATA), 0x5200);
+    }
+
+    fn writable_drive() -> Gayle {
+        let mut gayle = Gayle::new();
+        gayle
+            .attach_writable_ide(
+                vec![0; 4096],
+                IdeGeometry {
+                    cylinders: 2,
+                    heads: 1,
+                    sectors: 4,
+                },
+            )
+            .expect("valid writable image");
+        gayle
+    }
+
+    #[test]
+    fn write_multiple_interrupts_after_each_block_and_survives_restore() {
+        let mut gayle = writable_drive();
+        gayle.write(ENABLE, GAYLE_CS_IDE);
+        gayle.write(COUNT, 2);
+        gayle.write(STATUS, 0xc6);
+        gayle.service_ide();
+        assert_eq!(gayle.read_bus(STATUS), 0x50);
+        gayle.write(REQUEST, 0x7c);
+
+        gayle.write(COUNT, 3);
+        gayle.write(SECTOR, 4);
+        gayle.write(STATUS, 0xc5);
+        assert!(gayle.export_writable_ide().is_none());
+        gayle.service_ide();
+        assert_eq!(gayle.read_bus(ALT_STATUS), 0x58);
+        assert!(!gayle.int2_pending());
+        assert_eq!(gayle.read_bus_word(DATA), 0xffff);
+        gayle.write_word(DATA, 0x0123);
+        assert_eq!(
+            gayle.diagnostic_snapshot().ide.media_position_bytes,
+            Some(1538)
+        );
+
+        let state = gayle.ide_state().expect("mounted state");
+        assert_eq!(state.geometry().cylinders, 2);
+        let mut restored = Gayle::from_register_state(gayle.register_state());
+        restored
+            .restore_ide_state(Some(state))
+            .expect("valid write state");
+        assert!(restored.export_writable_ide().is_none());
+        for _ in 1..512 {
+            restored.write_word(DATA + 2, 0x4567);
+        }
+        assert_eq!(restored.read_bus(ALT_STATUS), 0x80);
+        assert!(!restored.int2_pending());
+        assert!(restored.export_writable_ide().is_none());
+        let pending = restored.ide_state();
+        restored.restore_ide_state(pending).expect("pending block");
+        restored.service_ide();
+        assert!(restored.int2_pending());
+        assert_eq!(restored.read_bus(STATUS), 0x58);
+        assert_eq!(restored.read_bus(COUNT), 1);
+        assert_eq!(restored.read_bus(SECTOR), 2);
+        assert_eq!(restored.read_bus(0xda0010), 1);
+        restored.write(REQUEST, 0x7c);
+        for _ in 0..256 {
+            restored.write_word(DATA, 0x89ab);
+        }
+        restored.service_ide();
+        assert!(restored.int2_pending());
+        assert_eq!(restored.read_bus(STATUS), 0x50);
+        assert_eq!(restored.read_bus(COUNT), 0);
+        let image = restored.export_writable_ide().expect("complete image");
+        assert_eq!(&image[1536..1540], &[0x01, 0x23, 0x45, 0x67]);
+        assert!(
+            image[1540..2560]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&word| word == [0x45, 0x67])
+        );
+        assert!(
+            image[2560..3072]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&word| word == [0x89, 0xab])
+        );
+        assert_eq!(&image[3072..], &[0; 1024]);
+        gayle.reset();
+        assert_eq!(
+            gayle.export_writable_ide().expect("original clone"),
+            &[0; 4096]
+        );
+    }
+
+    #[test]
+    fn write_sectors_rejects_out_of_range_and_reset_discards_partial_data() {
+        let mut gayle = writable_drive();
+        gayle.write(DEVICE, 0xe0);
+        gayle.write(SECTOR, 8);
+        gayle.write(STATUS, 0x30);
+        gayle.service_ide();
+        assert_eq!(gayle.read_bus(STATUS), 0x51);
+        assert_eq!(gayle.read_bus(ERROR), 0x10);
+
+        gayle.write(SECTOR, 7);
+        gayle.write(STATUS, 0x31);
+        gayle.service_ide();
+        for _ in 0..256 {
+            gayle.write_word(DATA, 0x1234);
+        }
+        gayle.service_ide();
+        gayle.write(SECTOR, 6);
+        gayle.write(COUNT, 1);
+        gayle.write(STATUS, 0x30);
+        gayle.service_ide();
+        gayle.write_word(DATA, 0xabcd);
+        gayle.write(ALT_STATUS, 4);
+        gayle.write(ALT_STATUS, 0);
+        gayle.service_ide();
+        let image = gayle
+            .export_writable_ide()
+            .expect("write no longer pending");
+        assert_eq!(&image[3072..3584], &[0; 512]);
+        assert!(
+            image[3584..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|&word| word == [0x12, 0x34])
+        );
+        gayle.write(STATUS, 0xe7);
+        gayle.service_ide();
+        assert_eq!(gayle.read_bus(STATUS), 0x50);
+        gayle.restore_ide_state(None).expect("unmount");
+        assert!(!gayle.has_ide());
+        assert!(gayle.ide_state().is_none());
+    }
+
+    #[test]
+    fn restore_checks_transport_bounds_before_replacing_the_drive() {
+        let mut gayle = drive();
+        for command in [0xec, 0x20] {
+            gayle.write(STATUS, command);
+            gayle.service_ide();
+            let state = gayle.ide_state().expect("mounted drive");
+            assert!(state.is_valid());
+            let mut invalid = state.clone();
+            match invalid.ide.transfer.as_mut().expect("data transfer") {
+                super::Transfer::Identify { word } => *word = 256,
+                super::Transfer::Read { offset, .. } => *offset = usize::MAX,
+                super::Transfer::Write(_) => unreachable!("read command"),
+            }
+            assert!(gayle.restore_ide_state(Some(invalid)).is_err());
+            assert!(gayle.ide_state().expect("unchanged drive").is_valid());
+            gayle.restore_ide_state(Some(state)).expect("valid state");
+        }
+        let mut state = gayle.ide_state().expect("mounted drive");
+        state.ide.heads = 0;
+        assert!(!state.is_valid());
+        state.ide.heads = 1;
+        state.ide.transfer = None;
+        state.ide.pending = Some(super::Pending::CommitWrite);
+        assert!(!state.is_valid());
     }
 
     #[test]
