@@ -35,6 +35,13 @@ pub use ide::{IdeGeometry, InvalidIdeImage};
 
 // ── Gayle Card Status register bit definitions ────────────────────
 
+/// A1200 Gayle identification port. The 3.1 ROM samples bit 7 on each read.
+pub const AGA_GAYLE_ID_PORT: u32 = 0x00DE_1000;
+
+// AA Gayle identification, most significant bit first (WinUAE gayle2_read;
+// the A1200 Kickstart 3.1 probe reads the first four bits at $DE1000).
+const AGA_GAYLE_ID: u8 = 0xd1;
+
 /// IDE interrupt active.
 pub const GAYLE_CS_IDE: u8 = 0x80;
 /// Card detect — card is inserted.
@@ -453,6 +460,8 @@ pub struct Gayle {
     // Media and transport state are external to the existing snapshot schema.
     #[serde(skip)]
     ide: Option<ide::Ide>,
+    #[serde(skip)]
+    aga_id_shift: u8,
 }
 
 impl Gayle {
@@ -467,6 +476,7 @@ impl Gayle {
             pcmcia_reset: false,
             pcmcia_card_status: None,
             ide: None,
+            aga_id_shift: AGA_GAYLE_ID,
         }
     }
 
@@ -480,6 +490,7 @@ impl Gayle {
     ) -> Result<(), InvalidIdeImage> {
         self.ide = Some(ide::Ide::new(bytes, geometry)?);
         self.gayle_irq &= !GAYLE_CS_IDE;
+        self.aga_id_shift = AGA_GAYLE_ID;
         Ok(())
     }
 
@@ -511,6 +522,11 @@ impl Gayle {
 
     /// Read a byte on the CPU bus, acknowledging ATA Status on a live read.
     pub fn read_bus(&mut self, addr: u32) -> u8 {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            let bit = self.aga_id_shift & 0x80;
+            self.aga_id_shift <<= 1;
+            return bit;
+        }
         if let Some(reg) = ide_register(addr)
             && let Some(ide) = &mut self.ide
         {
@@ -521,6 +537,9 @@ impl Gayle {
 
     /// Read a word on the CPU bus, consuming one word from the ATA data port.
     pub fn read_bus_word(&mut self, addr: u32) -> u16 {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            return u16::from(self.read_bus(addr)) << 8;
+        }
         if let Some(reg) = ide_register(addr)
             && let Some(ide) = &mut self.ide
         {
@@ -537,6 +556,9 @@ impl Gayle {
     /// the A1200 Gayle filter return `0`.
     #[must_use]
     pub const fn read(&self, addr: u32) -> u8 {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            return self.aga_id_shift & 0x80;
+        }
         let local = addr & 0x000F_FFFF;
 
         // A1200 address filter: only respond when bits 17 and 19 are
@@ -575,6 +597,9 @@ impl Gayle {
     /// Use [`Self::peek_bus_word`] to inspect attached media data.
     #[must_use]
     pub const fn read_word(&self, addr: u32) -> u16 {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            return (self.read(addr) as u16) << 8;
+        }
         let local = addr & 0x000F_FFFF;
         if local & 0x000A_0000 != 0x000A_0000 {
             return 0;
@@ -607,6 +632,10 @@ impl Gayle {
 
     /// Write a byte to a Gayle-decoded address.
     pub fn write(&mut self, addr: u32, val: u8) {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            self.aga_id_shift = AGA_GAYLE_ID;
+            return;
+        }
         let local = addr & 0x000F_FFFF;
 
         if local & 0x000A_0000 != 0x000A_0000 {
@@ -641,6 +670,10 @@ impl Gayle {
 
     /// Write a 16-bit word to a Gayle-decoded address.
     pub fn write_word(&mut self, addr: u32, val: u16) {
+        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+            self.write(addr, 0);
+            return;
+        }
         let local = addr & 0x000F_FFFF;
         if local & 0x000A_0000 != 0x000A_0000 {
             return;
