@@ -13,11 +13,10 @@ retro-computing emulators. The Amiga machines use it.
 ## What it models
 
 Gayle sits on the `$D80000-$DFFFFF` address range. This crate covers the
-part of it that lets Kickstart 3.x probe the chip without crashing. I call
-that "Stage A".
+IDE, interrupt and PCMCIA interfaces.
 
-- **IDE task-file registers** at `$DA0000-$DA3FFF`, as a bus with no drive
-  attached: STATUS reads `$7F`, the other registers read `$FF`, word reads of
+- **IDE task-file registers** at `$DA0000-$DA3FFF`. The optional ATA device reads
+  a raw image using CHS or LBA28 and aborts write commands. With the bus empty, STATUS reads `$7F`, the other registers read `$FF`, word reads of
   the data register return `$FFFF`, and writes are dropped.
 - **Four control registers** at `$DA8000-$DABFFF`: Card Status, Interrupt
   Request, Interrupt Enable and Configuration. They store what is written to
@@ -53,6 +52,12 @@ let gayle = Gayle::new();
 assert_eq!(gayle.read(0x00DA_001C), 0x7F);
 ```
 
+Call `attach_read_only_ide` with the image bytes and matching CHS geometry.
+Route CPU reads through `read_bus` and `read_bus_word`, and call `service_ide`
+from the board clock to complete pending operations and sample the IRQ. A saved
+state omits the attached image and task file, so a host should reject saved-state
+operations while the drive is mounted.
+
 The [API documentation](https://docs.rs/emu198x-commodore-gayle) is on
 docs.rs.
 
@@ -60,11 +65,11 @@ docs.rs.
 
 The crate has no `tests/` directory. Its tests are unit tests in
 [`src/lib.rs`](https://github.com/emu198x/commodore-gayle/blob/main/crates/emu198x-commodore-gayle/src/lib.rs).
-Only the PCMCIA tests are compared with an outside source.
 
 | Area | Checked against |
 |---|---|
 | Control-register reset values and write behaviour, no-drive IDE reads and writes, the address filter, and the diagnostic snapshot | The tests' own expectations. No outside source is named. |
+| ATA task file, PIO reads, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and WinUAE’s A1200 register decode |
 | PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
 | PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |
 
@@ -101,7 +106,8 @@ These are places where I don't know that the crate is right.
 
 ## Not modelled
 
-- **IDE drives.** There is no drive behind the task-file registers.
+- **IDE drive features.** Writable media, a second device, ATAPI, DMA, and
+  physical disk latency.
   ([emu198x#102](https://github.com/emu198x/emu198x/issues/102))
 - **PCMCIA cards, and the machine's side of the slot.** No card backend is
   included ([emu198x#2721](https://github.com/emu198x/emu198x/issues/2721)),

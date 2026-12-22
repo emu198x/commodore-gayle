@@ -26,9 +26,12 @@
 //! (10 July 1991). That document predates the A600 and A1200, and its memory
 //! map differs from theirs. The window addresses here are the A1200's.
 //!
-//! IDE drive emulation (`emu198x#102`), A600/A1200 machine bus wiring
-//! (`emu198x#2720`), and concrete PCMCIA card backends (`emu198x#2721`)
-//! live in separate slices.
+//! An optional read-only ATA device serves raw sectors over the IDE task file.
+//! The board supplies service events and routes Gayle’s interrupt outputs.
+
+mod ide;
+
+pub use ide::{IdeGeometry, InvalidIdeImage};
 
 // ── Gayle Card Status register bit definitions ────────────────────
 
@@ -311,7 +314,7 @@ pub struct GayleInterruptDiagnosticSnapshot {
     /// Low two enable-register bits, for which this implementation assigns no
     /// interrupt-source behavior.
     pub non_source_enable_bits: u8,
-    /// Physical IDE IRQ input as implemented by the current no-drive model.
+    /// Physical IDE IRQ input.
     pub ide_irq_line_pending: bool,
 }
 
@@ -335,9 +338,7 @@ pub struct GayleConfigurationDiagnosticSnapshot {
 
 /// Side-effect-free view of the currently implemented IDE interface.
 ///
-/// Gayle presently has no IDE device or task-file state. The snapshot makes
-/// the fixed no-drive bus behavior explicit and reserves optional scalar
-/// fields for media metadata without copying any backing media payload.
+/// Reports the task file and optional media metadata without copying media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GayleIdeDiagnosticSnapshot {
     /// Whether an IDE drive backend is attached.
@@ -420,7 +421,7 @@ pub struct GayleDiagnosticSnapshot {
     pub interrupts: GayleInterruptDiagnosticSnapshot,
     /// Decoded low-nibble Configuration register.
     pub configuration: GayleConfigurationDiagnosticSnapshot,
-    /// Implemented IDE backend and fixed no-drive register behavior.
+    /// IDE task-file and media state.
     pub ide: GayleIdeDiagnosticSnapshot,
     /// Implemented PCMCIA backend and reported Card Status signals.
     pub pcmcia: GaylePcmciaDiagnosticSnapshot,
@@ -449,6 +450,9 @@ pub struct Gayle {
     /// Cached status of the currently attached PCMCIA card backend, if any.
     #[serde(default)]
     pcmcia_card_status: Option<PcmciaCardStatus>,
+    // Media and transport state are external to the existing snapshot schema.
+    #[serde(skip)]
+    ide: Option<ide::Ide>,
 }
 
 impl Gayle {
@@ -462,10 +466,73 @@ impl Gayle {
             gayle_cfg: 0,
             pcmcia_reset: false,
             pcmcia_card_status: None,
+            ide: None,
         }
     }
 
-    /// Read a byte from a Gayle-decoded address. Callers should only
+    /// Attach one read-only ATA device as device 0. The caller must supply
+    /// an exact raw-image geometry. Serializing Gayle omits this external
+    /// device, so a board must reject saved-state operations while mounted.
+    pub fn attach_read_only_ide(
+        &mut self,
+        bytes: Vec<u8>,
+        geometry: IdeGeometry,
+    ) -> Result<(), InvalidIdeImage> {
+        self.ide = Some(ide::Ide::new(bytes, geometry)?);
+        self.gayle_irq &= !GAYLE_CS_IDE;
+        Ok(())
+    }
+
+    /// Reset the gate array and its task file, keeping the mounted raw image.
+    pub fn reset(&mut self) {
+        let mut ide = self.ide.take();
+        if let Some(ide) = &mut ide {
+            ide.power_cycle();
+        }
+        *self = Self { ide, ..Self::new() };
+    }
+
+    /// Whether an ATA device is attached.
+    #[must_use]
+    pub const fn has_ide(&self) -> bool {
+        self.ide.is_some()
+    }
+
+    /// Service a pending ATA operation and sample the IRQ line. Call from
+    /// the board clock. Register accesses do not advance device time.
+    pub fn service_ide(&mut self) {
+        if let Some(ide) = &mut self.ide {
+            ide.service();
+            if ide.irq() {
+                self.gayle_irq |= GAYLE_CS_IDE;
+            }
+        }
+    }
+
+    /// Read a byte on the CPU bus, acknowledging ATA Status on a live read.
+    pub fn read_bus(&mut self, addr: u32) -> u8 {
+        if let Some(reg) = ide_register(addr)
+            && let Some(ide) = &mut self.ide
+        {
+            return ide.read(reg);
+        }
+        self.read(addr)
+    }
+
+    /// Read a word on the CPU bus, consuming one word from the ATA data port.
+    pub fn read_bus_word(&mut self, addr: u32) -> u16 {
+        if let Some(reg) = ide_register(addr)
+            && let Some(ide) = &mut self.ide
+        {
+            if reg == ide::DATA {
+                return ide.read_word();
+            }
+            return u16::from(ide.read(reg)) * 0x0101;
+        }
+        self.read_word(addr)
+    }
+
+    /// Peek at a byte without acknowledging ATA Status. Callers should only
     /// route addresses in `$D80000-$DFFFFF` here; addresses outside
     /// the A1200 Gayle filter return `0`.
     #[must_use]
@@ -489,6 +556,12 @@ impl Gayle {
             };
         }
 
+        if let Some(reg) = ide_register(addr)
+            && let Some(ide) = &self.ide
+        {
+            return ide.peek(reg);
+        }
+
         // IDE task-file registers at `$DA0000-$DA3FFF`. With no drive
         // attached, STATUS reads $7F and everything else reads $FF.
         if (local & 0x3FFF) == IDE_REG_STATUS {
@@ -498,9 +571,8 @@ impl Gayle {
         }
     }
 
-    /// Read a 16-bit word from a Gayle-decoded address. The IDE DATA
-    /// register transfers 16 bits at a time; with no drive, the read
-    /// returns `0xFFFF` (open bus).
+    /// Peek at a word without consuming ATA data or acknowledging Status.
+    /// Use [`Self::peek_bus_word`] to inspect attached media data.
     #[must_use]
     pub const fn read_word(&self, addr: u32) -> u16 {
         let local = addr & 0x000F_FFFF;
@@ -510,8 +582,27 @@ impl Gayle {
         if local & 0x8000 != 0 {
             return self.read(addr) as u16;
         }
+        if let Some(reg) = ide_register(addr)
+            && let Some(ide) = &self.ide
+        {
+            if reg == ide::DATA {
+                return ide.peek_word();
+            }
+            return (ide.peek(reg) as u16) * 0x0101;
+        }
         // IDE no-drive: open bus across both lanes.
         0xFFFF
+    }
+
+    /// Inspect a CPU bus word without altering any ATA state.
+    #[must_use]
+    pub fn peek_bus_word(&self, addr: u32) -> u16 {
+        if let Some(ide::DATA) = ide_register(addr)
+            && let Some(ide) = &self.ide
+        {
+            return ide.data_word();
+        }
+        self.read_word(addr)
     }
 
     /// Write a byte to a Gayle-decoded address.
@@ -541,8 +632,11 @@ impl Gayle {
             return;
         }
 
-        // IDE task-file write with no drive: silently dropped.
-        let _ = val;
+        if let Some(reg) = ide_register(addr)
+            && let Some(ide) = &mut self.ide
+        {
+            ide.write(reg, val);
+        }
     }
 
     /// Write a 16-bit word to a Gayle-decoded address.
@@ -555,14 +649,21 @@ impl Gayle {
             self.write(addr, val as u8);
             return;
         }
-        // IDE no-drive: drop the write.
-        let _ = val;
+        if let Some(reg) = ide_register(addr)
+            && reg != ide::DATA
+            && let Some(ide) = &mut self.ide
+        {
+            ide.write(reg, (val >> 8) as u8);
+        }
     }
 
     /// IDE IRQ line. Always low with no drive attached.
     #[must_use]
     pub const fn ide_irq_pending(&self) -> bool {
-        false
+        match &self.ide {
+            Some(ide) => ide.irq(),
+            None => false,
+        }
     }
 
     /// Update Gayle's view of the attached PCMCIA card (`None` when the slot is
@@ -724,7 +825,13 @@ impl Gayle {
     /// Card Status as software reads it: the bits it wrote, plus the card's lines.
     #[must_use]
     pub const fn card_status(&self) -> u8 {
-        self.gayle_cs | self.pcmcia_lines()
+        self.gayle_cs
+            | self.pcmcia_lines()
+            | if self.ide_irq_pending() {
+                GAYLE_CS_IDE
+            } else {
+                0
+            }
     }
 
     /// Borrow the current IRQ register value (debug / query).
@@ -801,13 +908,19 @@ impl Gayle {
                 bit_3: configuration & 0x08 != 0,
             },
             ide: GayleIdeDiagnosticSnapshot {
-                drive_attached: false,
+                drive_attached: self.has_ide(),
                 irq_line_pending: self.ide_irq_pending(),
-                status_register: IDE_NO_DRIVE_STATUS,
+                status_register: self.read(0xDA001C),
                 task_file_open_bus: IDE_NO_DRIVE_OPEN_BUS,
                 data_register_open_bus: u16::MAX,
-                media_size_bytes: None,
-                media_position_bytes: None,
+                media_size_bytes: match &self.ide {
+                    Some(ide) => Some(ide.len()),
+                    None => None,
+                },
+                media_position_bytes: match &self.ide {
+                    Some(ide) => ide.position(),
+                    None => None,
+                },
                 writes_discarded: true,
             },
             pcmcia: GaylePcmciaDiagnosticSnapshot {
@@ -841,6 +954,19 @@ impl Gayle {
                 ide_status_offset: IDE_REG_STATUS,
             },
         }
+    }
+}
+
+// Gayle ignores A0/A1 on the task file and mirrors it across A5 and A13.
+const fn ide_register(addr: u32) -> Option<u32> {
+    let local = addr & 0x000F_FFFF;
+    if local & 0x000F_C000 != 0x000A_0000 {
+        return None;
+    }
+    let reg = (local & 0x3fff & !0x2020) >> 2;
+    match reg {
+        0..=7 | 0x406 => Some(reg),
+        _ => None,
     }
 }
 
@@ -930,7 +1056,7 @@ mod tests {
             gayle_int: 0xAD,
             gayle_cfg: 0x0B,
             pcmcia_reset: false,
-            pcmcia_card_status: None,
+            ..Gayle::new()
         };
         let before = [
             g.read(0x00DA_8000),
@@ -982,7 +1108,7 @@ mod tests {
             gayle_int: 0xAD,
             gayle_cfg: 0x0B,
             pcmcia_reset: false,
-            pcmcia_card_status: None,
+            ..Gayle::new()
         };
 
         let snapshot = g.diagnostic_snapshot();
