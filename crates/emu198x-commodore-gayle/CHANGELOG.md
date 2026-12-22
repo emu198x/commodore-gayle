@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.4...emu198x-commodore-gayle-v0.1.5) - 2026-12-22
+
+### Added
+
+- support writable in-memory ATA images
+
+### Fixed
+
+- report writable ATA media in diagnostics
+
 ## [0.1.4](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.3...emu198x-commodore-gayle-v0.1.4) - 2026-12-22
 
 ### Fixed
