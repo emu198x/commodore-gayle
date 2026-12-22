@@ -26,7 +26,7 @@
 //! (10 July 1991). That document predates the A600 and A1200, and its memory
 //! map differs from theirs. The window addresses here are the A1200's.
 //!
-//! An optional read-only ATA device serves raw sectors over the IDE task file.
+//! An optional ATA device serves raw sectors over the IDE task file.
 //! The board supplies service events and routes Gayle’s interrupt outputs.
 
 mod ide;
@@ -448,6 +448,30 @@ pub struct GayleRegisterState {
     gayle_cfg: u8,
 }
 
+/// Versioned IDE media and transport state, including in-progress transfers.
+///
+/// Save alongside [`GayleRegisterState`], which carries the interrupt latch
+/// and other control registers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GayleIdeState {
+    ide: ide::Ide,
+    aga_id_shift: u8,
+}
+
+impl GayleIdeState {
+    /// The geometry of the attached disk.
+    #[must_use]
+    pub const fn geometry(&self) -> IdeGeometry {
+        self.ide.geometry()
+    }
+
+    /// Check media size and transfer bounds before installing a decoded state.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.ide.valid_snapshot()
+    }
+}
+
 /// Gayle gate array state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gayle {
@@ -516,16 +540,67 @@ impl Gayle {
     }
 
     /// Attach one read-only ATA device as device 0. The caller must supply
-    /// an exact raw-image geometry. Serializing Gayle omits this external
-    /// device, so a board must reject saved-state operations while mounted.
+    /// an exact raw-image geometry. Use [`Self::ide_state`] to save the device.
     pub fn attach_read_only_ide(
         &mut self,
         bytes: Vec<u8>,
         geometry: IdeGeometry,
     ) -> Result<(), InvalidIdeImage> {
-        self.ide = Some(ide::Ide::new(bytes, geometry)?);
+        self.attach_ide(bytes, geometry, false)
+    }
+
+    /// Attach a writable ATA device. Changes stay in memory until exported.
+    pub fn attach_writable_ide(
+        &mut self,
+        bytes: Vec<u8>,
+        geometry: IdeGeometry,
+    ) -> Result<(), InvalidIdeImage> {
+        self.attach_ide(bytes, geometry, true)
+    }
+
+    fn attach_ide(
+        &mut self,
+        bytes: Vec<u8>,
+        geometry: IdeGeometry,
+        writable: bool,
+    ) -> Result<(), InvalidIdeImage> {
+        self.ide = Some(ide::Ide::new(bytes, geometry, writable)?);
         self.gayle_irq &= !GAYLE_CS_IDE;
         self.aga_id_shift = AGA_GAYLE_ID;
+        Ok(())
+    }
+
+    /// Return committed image bytes from a writable drive when no write is pending.
+    #[must_use]
+    pub fn export_writable_ide(&self) -> Option<&[u8]> {
+        self.ide.as_ref()?.export()
+    }
+
+    /// Capture a mounted drive and its current transport state.
+    #[must_use]
+    pub fn ide_state(&self) -> Option<GayleIdeState> {
+        Some(GayleIdeState {
+            ide: self.ide.as_ref()?.clone(),
+            aga_id_shift: self.aga_id_shift,
+        })
+    }
+
+    /// Restore the IDE portion of a snapshot. Invalid input leaves Gayle intact.
+    pub fn restore_ide_state(
+        &mut self,
+        state: Option<GayleIdeState>,
+    ) -> Result<(), InvalidIdeImage> {
+        match state {
+            Some(state) if state.is_valid() => {
+                self.ide = Some(state.ide);
+                self.aga_id_shift = state.aga_id_shift;
+            }
+            Some(_) => return Err(InvalidIdeImage),
+            None => {
+                self.ide = None;
+                self.aga_id_shift = AGA_GAYLE_ID;
+            }
+        }
         Ok(())
     }
 
@@ -718,10 +793,13 @@ impl Gayle {
             return;
         }
         if let Some(reg) = ide_register(addr)
-            && reg != ide::DATA
             && let Some(ide) = &mut self.ide
         {
-            ide.write(reg, (val >> 8) as u8);
+            if reg == ide::DATA {
+                ide.write_word(val);
+            } else {
+                ide.write(reg, (val >> 8) as u8);
+            }
         }
     }
 
