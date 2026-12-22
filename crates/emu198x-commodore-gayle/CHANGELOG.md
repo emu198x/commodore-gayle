@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.3...emu198x-commodore-gayle-v0.1.4) - 2026-12-22
+
+### Fixed
+
+- preserve register-only Gayle snapshots
+
 ## [0.1.3](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.2...emu198x-commodore-gayle-v0.1.3) - 2026-12-22
 
 ### Added
