@@ -538,6 +538,44 @@ mod tests {
     }
 
     #[test]
+    fn failed_replacement_keeps_the_disk_and_power_cycle_cancels_pio() {
+        let mut gayle = drive();
+        let geometry = IdeGeometry {
+            cylinders: 2,
+            heads: 1,
+            sectors: 4,
+        };
+        assert_eq!(
+            gayle
+                .attach_read_only_ide(vec![0; 512], geometry)
+                .expect_err("a partial image cannot replace the disk"),
+            crate::InvalidIdeImage,
+        );
+
+        gayle.write(ENABLE, GAYLE_CS_IDE);
+        gayle.write(SECTOR, 2);
+        gayle.write(STATUS, 0x20);
+        gayle.service_ide();
+        assert!(gayle.int2_pending());
+        assert_eq!(
+            gayle.diagnostic_snapshot().ide.media_position_bytes,
+            Some(512)
+        );
+        assert_eq!(gayle.read_bus_word(DATA), 0x5201);
+
+        gayle.reset();
+        assert!(gayle.has_ide());
+        assert!(!gayle.int2_pending());
+        assert_eq!(gayle.read_bus_word(DATA), 0xffff);
+        assert_eq!(gayle.read_bus(STATUS), 0x50);
+        assert_eq!(gayle.read_bus(COUNT), 1);
+        assert_eq!(gayle.read_bus(SECTOR), 1);
+        gayle.write(STATUS, 0x20);
+        gayle.service_ide();
+        assert_eq!(gayle.read_bus_word(DATA), 0x5200);
+    }
+
+    #[test]
     fn write_aborts_and_lba_reads_the_original_bytes() {
         let mut gayle = drive();
         gayle.write(ALT_STATUS, 2); // nIEN masks the line.
