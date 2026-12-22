@@ -315,7 +315,7 @@ impl Ide {
         }
         match self.transfer {
             // Byte-addressable data is available only through the 16-bit port.
-            Some(Transfer::Identify { word }) => self.identity_word(word),
+            Some(Transfer::Identify { word }) => self.identity_word(word).swap_bytes(),
             Some(Transfer::Read { .. }) | None => 0xffff,
         }
     }
@@ -325,7 +325,9 @@ impl Ide {
             && self.device & DEVICE_1 == 0
             && let Some(Transfer::Read { offset, .. }) = self.transfer
         {
-            return u16::from_le_bytes([self.image[offset], self.image[offset + 1]]);
+            // Gayle places ATA D7–D0 on the upper Amiga data byte. The
+            // ATA low byte carries the first byte of a raw disk sector.
+            return u16::from_be_bytes([self.image[offset], self.image[offset + 1]]);
         }
         self.peek_word()
     }
@@ -492,12 +494,12 @@ mod tests {
         gayle.write(REQUEST, 0x7c);
         assert!(!gayle.int2_pending());
 
-        assert_eq!(gayle.peek_bus_word(DATA), 0x0040);
+        assert_eq!(gayle.peek_bus_word(DATA), 0x4000);
         let identity: Vec<_> = (0..256).map(|_| gayle.read_bus_word(DATA)).collect();
-        assert_eq!(identity[0], 0x0040);
-        assert_eq!(identity[1], 2);
-        assert_eq!(identity[6], 4);
-        assert_eq!(identity[60], 8);
+        assert_eq!(identity[0], 0x4000);
+        assert_eq!(identity[1], 0x0200);
+        assert_eq!(identity[6], 0x0400);
+        assert_eq!(identity[60], 0x0800);
         assert_eq!(gayle.read_bus(STATUS), 0x50);
     }
 
@@ -514,8 +516,8 @@ mod tests {
         gayle.service_ide();
         assert_eq!(gayle.read_bus(STATUS), 0x58);
         for sector in 3..5 {
-            assert_eq!(gayle.peek_bus_word(DATA), sector << 8 | 0x52);
-            assert_eq!(gayle.read_bus_word(DATA + 2), sector << 8 | 0x52);
+            assert_eq!(gayle.peek_bus_word(DATA), 0x5200 | sector);
+            assert_eq!(gayle.read_bus_word(DATA + 2), 0x5200 | sector);
             for _ in 1..256 {
                 assert_eq!(gayle.read_bus_word(DATA), 0);
             }
@@ -527,7 +529,7 @@ mod tests {
         assert_eq!(gayle.read_bus(STATUS), 0x58);
         assert_eq!(gayle.read_bus(COUNT), 1);
         assert_eq!(gayle.read_bus(SECTOR), 2);
-        assert_eq!(gayle.read_bus_word(DATA), 0x0552);
+        assert_eq!(gayle.read_bus_word(DATA), 0x5205);
         for _ in 1..256 {
             gayle.read_bus_word(DATA);
         }
@@ -553,7 +555,7 @@ mod tests {
         assert!(gayle.ide_irq_pending());
         gayle.write(STATUS, 0x20);
         gayle.service_ide();
-        assert_eq!(gayle.read_bus_word(DATA), 0x0652);
+        assert_eq!(gayle.read_bus_word(DATA), 0x5206);
         gayle.write(ALT_STATUS, 4); // SRST cancels the transfer.
         assert_eq!(gayle.read_bus(ALT_STATUS), 0x80);
         gayle.write(ALT_STATUS, 0);
