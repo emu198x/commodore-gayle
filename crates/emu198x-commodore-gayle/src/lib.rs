@@ -8,21 +8,27 @@
 //! - Four Gayle control registers at `$DA8000-$DABFFF` (Card Status,
 //!   Interrupt Request, Interrupt Enable, Configuration).
 //! - PCMCIA slot routing for common memory (`$600000-$9FFFFF`),
-//!   attribute/IO (`$A00000-$A5FFFF`), and card reset
+//!   attribute (`$A00000-$A1FFFF`), I/O (`$A20000-$A3FFFF`), and card reset
 //!   (`$A40000-$A5FFFF`).
 //!
-//! Stage A scope (per `knowledge/decisions/amiga-machine-rollout-plan.md`):
-//! enough to let Kickstart 3.x probe Gayle without crashing. With no
-//! IDE drive and no PCMCIA card, STATUS reads `$7F` ("no drive"),
-//! other IDE registers read `$FF`, and the control registers are
-//! zero-initialised and writeable. PCMCIA reads return `$FF` (no
-//! card detected).
+//! Address-space split:
+//! - `$D80000-$DFFFFF` (Gayle IDE and control registers): reads outside
+//!   Gayle's A1200 filter (`local & 0x000A_0000 != 0x000A_0000`) return `0`.
+//! - `$600000-$A5FFFF` (PCMCIA slot windows): reads with no card inserted,
+//!   while the slot is disabled (`GAYLE_CS_DIS`), or while card reset is
+//!   asserted return `$FF` (`0xFFFF` for word reads). That value is a
+//!   placeholder, not a measurement: Commodore's specification gives these
+//!   addresses to Zorro II when no card is present, so the machine decides
+//!   what an empty slot reads.
 //!
-//! IDE drive emulation, PCMCIA SRAM / CompactFlash / NE2000 support,
-//! and the full A600/A1200 hard-disk boot path land in later stages
-//! alongside the catalogue entries that require them. The full donor
-//! implementation lives at `Emu198x-Oldest/crates/commodore-gayle/`
-//! (2334 lines including 841 lines of NE2000 PCMCIA — dropped here).
+//! The status lines, their change bits and their interrupt levels follow
+//! section 19 of Commodore's "GAYLE Specification, Gate array for A300/A500+"
+//! (10 July 1991). That document predates the A600 and A1200, and its memory
+//! map differs from theirs. The window addresses here are the A1200's.
+//!
+//! IDE drive emulation (`emu198x#102`), A600/A1200 machine bus wiring
+//! (`emu198x#2720`), and concrete PCMCIA card backends (`emu198x#2721`)
+//! live in separate slices.
 
 // ── Gayle Card Status register bit definitions ────────────────────
 
@@ -60,6 +66,156 @@ const GAYLE_INTERRUPT_SOURCE_MASK: u8 = 0xFC;
 const GAYLE_IRQ_RESET: u8 = 0x02;
 /// BERR control bit in the Gayle interrupt-request register.
 const GAYLE_IRQ_BERR: u8 = 0x01;
+/// Interrupt-enable bit routing `BVD1`/`BVD2` to `INT6` (`1`) or `INT2` (`0`).
+pub const GAYLE_INT_BVD_LEV: u8 = 0x02;
+/// Interrupt-enable bit routing `BSY` to `INT6` (`1`) or `INT2` (`0`).
+pub const GAYLE_INT_BSY_LEV: u8 = 0x01;
+
+/// Base address of the 4 MiB PCMCIA common-memory window.
+pub const PCMCIA_COMMON_START: u32 = 0x0060_0000;
+/// Exclusive end address of the PCMCIA common-memory window.
+pub const PCMCIA_COMMON_END: u32 = 0x00A0_0000;
+/// Base address of the 128 KiB PCMCIA attribute-memory window.
+pub const PCMCIA_ATTR_START: u32 = 0x00A0_0000;
+/// Exclusive end address of the PCMCIA attribute-memory window.
+pub const PCMCIA_ATTR_END: u32 = 0x00A2_0000;
+/// Base address of the 128 KiB PCMCIA I/O window.
+pub const PCMCIA_IO_START: u32 = 0x00A2_0000;
+/// Exclusive end address of the PCMCIA I/O window.
+pub const PCMCIA_IO_END: u32 = 0x00A4_0000;
+/// Base address of the 128 KiB PCMCIA card-reset window.
+pub const PCMCIA_RESET_START: u32 = 0x00A4_0000;
+/// Exclusive end address of the PCMCIA card-reset window.
+pub const PCMCIA_RESET_END: u32 = 0x00A6_0000;
+/// Placeholder byte returned by an empty, disabled, or reset PCMCIA slot.
+pub const PCMCIA_OPEN_BUS: u8 = 0xFF;
+
+/// Addressable PCMCIA memory/register space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PcmciaSpace {
+    /// 4 MiB common-memory window (`$600000-$9FFFFF`).
+    CommonMemory,
+    /// 128 KiB attribute-memory / CIS tuple window (`$A00000-$A1FFFF`).
+    AttributeMemory,
+    /// 128 KiB I/O space (`$A20000-$A3FFFF`).
+    Io,
+}
+
+/// Decoded PCMCIA slot window for a 24-bit Amiga CPU address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PcmciaWindow {
+    /// Access targeting a card space at the given window-relative byte offset.
+    Space {
+        /// Target PCMCIA space.
+        space: PcmciaSpace,
+        /// Byte offset within that space.
+        offset: u32,
+    },
+    /// Access targeting the card-reset region (`$A40000-$A5FFFF`).
+    Reset,
+}
+
+/// Decode a 24-bit Amiga address into a PCMCIA slot window, if in range.
+#[must_use]
+pub const fn decode_pcmcia_window(addr: u32) -> Option<PcmciaWindow> {
+    let addr24 = addr & 0x00FF_FFFF;
+    if addr24 >= PCMCIA_COMMON_START && addr24 < PCMCIA_COMMON_END {
+        Some(PcmciaWindow::Space {
+            space: PcmciaSpace::CommonMemory,
+            offset: addr24 - PCMCIA_COMMON_START,
+        })
+    } else if addr24 >= PCMCIA_ATTR_START && addr24 < PCMCIA_ATTR_END {
+        Some(PcmciaWindow::Space {
+            space: PcmciaSpace::AttributeMemory,
+            offset: addr24 - PCMCIA_ATTR_START,
+        })
+    } else if addr24 >= PCMCIA_IO_START && addr24 < PCMCIA_IO_END {
+        Some(PcmciaWindow::Space {
+            space: PcmciaSpace::Io,
+            offset: addr24 - PCMCIA_IO_START,
+        })
+    } else if addr24 >= PCMCIA_RESET_START && addr24 < PCMCIA_RESET_END {
+        Some(PcmciaWindow::Reset)
+    } else {
+        None
+    }
+}
+
+/// Live hardware status reported by an attached PCMCIA card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PcmciaCardStatus {
+    /// Card is physically present in the slot (`CCDET`).
+    pub card_detected: bool,
+    /// First battery-voltage / status-change line (`BVD1`).
+    pub battery_voltage_detect_1: bool,
+    /// Second battery-voltage / digital-audio line (`BVD2`).
+    pub battery_voltage_detect_2: bool,
+    /// Card is writable (`WR`).
+    pub writable: bool,
+    /// Card is asserting busy / interrupt (`BSY` / `IRQ`).
+    pub irq_pending: bool,
+    /// Size of the card's common-memory space in bytes, if exposed.
+    pub common_memory_size_bytes: Option<u64>,
+    /// Size of the card's attribute-memory space in bytes, if exposed.
+    pub attribute_memory_size_bytes: Option<u64>,
+    /// Size of the card's I/O space in bytes, if exposed.
+    pub io_space_size_bytes: Option<u64>,
+}
+
+impl PcmciaCardStatus {
+    /// Card Status bits for these lines. With no card detected, every line
+    /// reads as negated.
+    const fn to_cs_bits(self) -> u8 {
+        if !self.card_detected {
+            return 0;
+        }
+        let mut bits = GAYLE_CS_CCDET;
+        if self.battery_voltage_detect_1 {
+            bits |= GAYLE_CS_BVD1;
+        }
+        if self.battery_voltage_detect_2 {
+            bits |= GAYLE_CS_BVD2;
+        }
+        if self.writable {
+            bits |= GAYLE_CS_WR;
+        }
+        if self.irq_pending {
+            bits |= GAYLE_CS_BSY;
+        }
+        bits
+    }
+}
+
+/// Interface implemented by PCMCIA card backends attached to Gayle.
+pub trait PcmciaCard {
+    /// Return the card's current status lines and space sizes.
+    fn status(&self) -> PcmciaCardStatus;
+
+    /// Read a byte from `space` at window-relative `offset`.
+    fn read_byte(&self, space: PcmciaSpace, offset: u32) -> u8;
+
+    /// Write a byte to `space` at window-relative `offset`. A write-protected
+    /// card must ignore writes to its memory; Gayle passes them through.
+    fn write_byte(&mut self, space: PcmciaSpace, offset: u32, val: u8);
+
+    /// Read a big-endian 16-bit word from `space` at window-relative `offset`.
+    fn read_word(&self, space: PcmciaSpace, offset: u32) -> u16 {
+        let hi = self.read_byte(space, offset) as u16;
+        let lo = self.read_byte(space, offset.wrapping_add(1)) as u16;
+        (hi << 8) | lo
+    }
+
+    /// Write a big-endian 16-bit word to `space` at window-relative `offset`.
+    fn write_word(&mut self, space: PcmciaSpace, offset: u32, val: u16) {
+        self.write_byte(space, offset, (val >> 8) as u8);
+        self.write_byte(space, offset.wrapping_add(1), val as u8);
+    }
+
+    /// Notify the card when Gayle's PCMCIA reset signal is asserted or released.
+    fn set_reset(&mut self, asserted: bool) {
+        let _ = asserted;
+    }
+}
 
 /// Side-effect-free view of Gayle's four implemented control registers.
 ///
@@ -272,10 +428,12 @@ pub struct GayleDiagnosticSnapshot {
     pub address_decode: GayleAddressDecodeDiagnosticSnapshot,
 }
 
-/// Gayle gate array state. Stage A: no IDE drive, no PCMCIA card.
+/// Gayle gate array state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gayle {
-    /// Card Status register at `$DA8000`.
+    /// Bits software has written to Card Status at `$DA8000`. A `1` in a
+    /// line's position makes it read as asserted whatever the card does; the
+    /// card's own lines are added by [`Gayle::card_status`].
     gayle_cs: u8,
     /// Interrupt Request register at `$DA9000`. Bits 2..7 are
     /// write-to-clear; bits 0..1 (RESET/BERR) are written directly.
@@ -285,6 +443,12 @@ pub struct Gayle {
     /// Configuration register at `$DAB000`. Only the low nibble is
     /// significant.
     gayle_cfg: u8,
+    /// Whether the PCMCIA card-reset line (`$A40000-$A5FFFF`) is currently asserted.
+    #[serde(default)]
+    pcmcia_reset: bool,
+    /// Cached status of the currently attached PCMCIA card backend, if any.
+    #[serde(default)]
+    pcmcia_card_status: Option<PcmciaCardStatus>,
 }
 
 impl Gayle {
@@ -296,6 +460,8 @@ impl Gayle {
             gayle_irq: 0,
             gayle_int: 0,
             gayle_cfg: 0,
+            pcmcia_reset: false,
+            pcmcia_card_status: None,
         }
     }
 
@@ -316,7 +482,7 @@ impl Gayle {
         // Gayle control registers at `$DA8000-$DABFFF`: bit 15 set.
         if local & 0x8000 != 0 {
             return match (local >> 12) & 0x03 {
-                0 => self.gayle_cs,
+                0 => self.card_status(),
                 1 => self.gayle_irq,
                 2 => self.gayle_int,
                 _ => self.gayle_cfg & 0x0F,
@@ -358,7 +524,11 @@ impl Gayle {
 
         if local & 0x8000 != 0 {
             match (local >> 12) & 0x03 {
-                0 => self.gayle_cs = val,
+                0 => {
+                    let before = self.pcmcia_lines();
+                    self.gayle_cs = val;
+                    self.latch_line_changes(before);
+                }
                 1 => {
                     // Bits 2..7: writing 0 clears the corresponding
                     // flag. Bits 0..1 (RESET / BERR) are written
@@ -395,10 +565,166 @@ impl Gayle {
         false
     }
 
-    /// Borrow the current Card Status register value (debug / query).
+    /// Update Gayle's view of the attached PCMCIA card (`None` when the slot is
+    /// empty), latching a change bit for every status line that moved.
+    pub fn sync_pcmcia_card(&mut self, card: Option<&dyn PcmciaCard>) {
+        let before = self.pcmcia_lines();
+        self.pcmcia_card_status = card.map(PcmciaCard::status);
+        self.latch_line_changes(before);
+    }
+
+    /// Card lines as Gayle sees them. Disabling the slot makes them all appear
+    /// inactive.
+    const fn pcmcia_lines(&self) -> u8 {
+        match self.pcmcia_card_status {
+            Some(status) if self.gayle_cs & GAYLE_CS_DIS == 0 => status.to_cs_bits(),
+            _ => 0,
+        }
+    }
+
+    /// Latch a change bit for each card line that differs from `before`, in
+    /// either direction. A disabled slot latches nothing, and routing digital
+    /// audio disconnects `BVD2` from the interrupt logic.
+    const fn latch_line_changes(&mut self, before: u8) {
+        if self.gayle_cs & GAYLE_CS_DIS != 0 {
+            return;
+        }
+        let mut changed = before ^ self.pcmcia_lines();
+        if self.gayle_cs & GAYLE_CS_DAEN != 0 {
+            changed &= !GAYLE_CS_BVD2;
+        }
+        self.gayle_irq |= changed;
+    }
+
+    /// Read a byte from a PCMCIA slot window (`$600000-$A5FFFF`).
+    ///
+    /// Reading the reset window (`$A40000-$A5FFFF`) deasserts card reset.
+    /// Returns [`PCMCIA_OPEN_BUS`] (`$FF`) when the slot is empty, disabled
+    /// (`GAYLE_CS_DIS`), or held in reset.
+    pub fn read_pcmcia(&mut self, mut card: Option<&mut dyn PcmciaCard>, addr: u32) -> u8 {
+        match decode_pcmcia_window(addr) {
+            Some(PcmciaWindow::Reset) => {
+                self.pcmcia_reset = false;
+                if let Some(c) = card.as_deref_mut() {
+                    c.set_reset(false);
+                }
+                PCMCIA_OPEN_BUS
+            }
+            Some(PcmciaWindow::Space { space, offset }) => {
+                if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
+                    return PCMCIA_OPEN_BUS;
+                }
+                card.map_or(PCMCIA_OPEN_BUS, |c| c.read_byte(space, offset))
+            }
+            None => PCMCIA_OPEN_BUS,
+        }
+    }
+
+    /// Read a 16-bit big-endian word from a PCMCIA slot window (`$600000-$A5FFFF`).
+    pub fn read_pcmcia_word(&mut self, mut card: Option<&mut dyn PcmciaCard>, addr: u32) -> u16 {
+        match decode_pcmcia_window(addr) {
+            Some(PcmciaWindow::Reset) => {
+                self.pcmcia_reset = false;
+                if let Some(c) = card.as_deref_mut() {
+                    c.set_reset(false);
+                }
+                u16::from(PCMCIA_OPEN_BUS) << 8 | u16::from(PCMCIA_OPEN_BUS)
+            }
+            Some(PcmciaWindow::Space { space, offset }) => {
+                if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
+                    return 0xFFFF;
+                }
+                card.map_or(0xFFFF, |c| c.read_word(space, offset))
+            }
+            None => 0xFFFF,
+        }
+    }
+
+    /// Write a byte to a PCMCIA slot window (`$600000-$A5FFFF`).
+    ///
+    /// Writing the reset window (`$A40000-$A5FFFF`) asserts card reset.
+    /// Writes to card spaces are dropped while the slot is disabled or in reset.
+    pub fn write_pcmcia(&mut self, card: Option<&mut dyn PcmciaCard>, addr: u32, val: u8) {
+        match decode_pcmcia_window(addr) {
+            Some(PcmciaWindow::Reset) => {
+                self.pcmcia_reset = true;
+                if let Some(c) = card {
+                    c.set_reset(true);
+                }
+            }
+            Some(PcmciaWindow::Space { space, offset }) => {
+                if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
+                    return;
+                }
+                if let Some(c) = card {
+                    c.write_byte(space, offset, val);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Write a 16-bit big-endian word to a PCMCIA slot window (`$600000-$A5FFFF`).
+    pub fn write_pcmcia_word(&mut self, card: Option<&mut dyn PcmciaCard>, addr: u32, val: u16) {
+        match decode_pcmcia_window(addr) {
+            Some(PcmciaWindow::Reset) => {
+                self.pcmcia_reset = true;
+                if let Some(c) = card {
+                    c.set_reset(true);
+                }
+            }
+            Some(PcmciaWindow::Space { space, offset }) => {
+                if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
+                    return;
+                }
+                if let Some(c) = card {
+                    c.write_word(space, offset, val);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Whether the PCMCIA card-reset line is currently asserted.
+    #[must_use]
+    pub const fn pcmcia_reset_asserted(&self) -> bool {
+        self.pcmcia_reset
+    }
+
+    /// Whether Gayle is currently asserting Amiga `INT2` (level 2).
+    #[must_use]
+    pub const fn int2_pending(&self) -> bool {
+        let active = self.gayle_irq & self.gayle_int & GAYLE_INTERRUPT_SOURCE_MASK;
+        if active & (GAYLE_CS_IDE | GAYLE_CS_WR) != 0 {
+            return true;
+        }
+        if (self.gayle_int & GAYLE_INT_BVD_LEV == 0)
+            && (active & (GAYLE_CS_BVD1 | GAYLE_CS_BVD2) != 0)
+        {
+            return true;
+        }
+        (self.gayle_int & GAYLE_INT_BSY_LEV == 0) && (active & GAYLE_CS_BSY != 0)
+    }
+
+    /// Whether Gayle is currently asserting Amiga `INT6` (level 6).
+    #[must_use]
+    pub const fn int6_pending(&self) -> bool {
+        let active = self.gayle_irq & self.gayle_int & GAYLE_INTERRUPT_SOURCE_MASK;
+        if active & GAYLE_CS_CCDET != 0 {
+            return true;
+        }
+        if (self.gayle_int & GAYLE_INT_BVD_LEV != 0)
+            && (active & (GAYLE_CS_BVD1 | GAYLE_CS_BVD2) != 0)
+        {
+            return true;
+        }
+        (self.gayle_int & GAYLE_INT_BSY_LEV != 0) && (active & GAYLE_CS_BSY != 0)
+    }
+
+    /// Card Status as software reads it: the bits it wrote, plus the card's lines.
     #[must_use]
     pub const fn card_status(&self) -> u8 {
-        self.gayle_cs
+        self.gayle_cs | self.pcmcia_lines()
     }
 
     /// Borrow the current IRQ register value (debug / query).
@@ -426,23 +752,24 @@ impl Gayle {
     /// latch is advanced and no backing media payload is read.
     #[must_use]
     pub const fn diagnostic_snapshot(&self) -> GayleDiagnosticSnapshot {
+        let status = self.card_status();
         let card_status = GayleCardStatusDiagnosticSnapshot {
-            raw: self.gayle_cs,
-            ide_interrupt_active: self.gayle_cs & GAYLE_CS_IDE != 0,
-            card_detected: self.gayle_cs & GAYLE_CS_CCDET != 0,
-            battery_voltage_detect_1: self.gayle_cs & GAYLE_CS_BVD1 != 0,
-            battery_voltage_detect_2: self.gayle_cs & GAYLE_CS_BVD2 != 0,
-            card_writable: self.gayle_cs & GAYLE_CS_WR != 0,
-            card_interrupt_pending: self.gayle_cs & GAYLE_CS_BSY != 0,
-            digital_audio_enabled: self.gayle_cs & GAYLE_CS_DAEN != 0,
-            pcmcia_disabled: self.gayle_cs & GAYLE_CS_DIS != 0,
+            raw: status,
+            ide_interrupt_active: status & GAYLE_CS_IDE != 0,
+            card_detected: status & GAYLE_CS_CCDET != 0,
+            battery_voltage_detect_1: status & GAYLE_CS_BVD1 != 0,
+            battery_voltage_detect_2: status & GAYLE_CS_BVD2 != 0,
+            card_writable: status & GAYLE_CS_WR != 0,
+            card_interrupt_pending: status & GAYLE_CS_BSY != 0,
+            digital_audio_enabled: status & GAYLE_CS_DAEN != 0,
+            pcmcia_disabled: status & GAYLE_CS_DIS != 0,
         };
         let enabled_request_mask = self.gayle_irq & self.gayle_int & GAYLE_INTERRUPT_SOURCE_MASK;
         let configuration = self.gayle_cfg & 0x0F;
 
         GayleDiagnosticSnapshot {
             registers: GayleRegisterDiagnosticSnapshot {
-                card_status: self.gayle_cs,
+                card_status: status,
                 interrupt_request: self.gayle_irq,
                 interrupt_enable: self.gayle_int,
                 configuration,
@@ -484,7 +811,7 @@ impl Gayle {
                 writes_discarded: true,
             },
             pcmcia: GaylePcmciaDiagnosticSnapshot {
-                backend_attached: false,
+                backend_attached: self.pcmcia_card_status.is_some(),
                 reported_card_detected: card_status.card_detected,
                 slot_disabled: card_status.pcmcia_disabled,
                 interrupt_pending: card_status.card_interrupt_pending,
@@ -492,9 +819,18 @@ impl Gayle {
                 digital_audio_enabled: card_status.digital_audio_enabled,
                 battery_voltage_detect_1: card_status.battery_voltage_detect_1,
                 battery_voltage_detect_2: card_status.battery_voltage_detect_2,
-                common_memory_size_bytes: None,
-                attribute_memory_size_bytes: None,
-                io_space_size_bytes: None,
+                common_memory_size_bytes: match self.pcmcia_card_status {
+                    Some(status) => status.common_memory_size_bytes,
+                    None => None,
+                },
+                attribute_memory_size_bytes: match self.pcmcia_card_status {
+                    Some(status) => status.attribute_memory_size_bytes,
+                    None => None,
+                },
+                io_space_size_bytes: match self.pcmcia_card_status {
+                    Some(status) => status.io_space_size_bytes,
+                    None => None,
+                },
             },
             address_decode: GayleAddressDecodeDiagnosticSnapshot {
                 local_address_mask: 0x000F_FFFF,
@@ -516,10 +852,7 @@ impl Default for Gayle {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        GAYLE_CS_BSY, GAYLE_CS_BVD1, GAYLE_CS_BVD2, GAYLE_CS_CCDET, GAYLE_CS_DAEN, GAYLE_CS_DIS,
-        GAYLE_CS_IDE, GAYLE_CS_WR, Gayle, IDE_NO_DRIVE_OPEN_BUS, IDE_NO_DRIVE_STATUS,
-    };
+    use super::*;
 
     #[test]
     fn new_starts_with_all_control_registers_zero() {
@@ -596,6 +929,8 @@ mod tests {
             gayle_irq: 0xFF,
             gayle_int: 0xAD,
             gayle_cfg: 0x0B,
+            pcmcia_reset: false,
+            pcmcia_card_status: None,
         };
         let before = [
             g.read(0x00DA_8000),
@@ -646,6 +981,8 @@ mod tests {
             gayle_irq: 0xFF,
             gayle_int: 0xAD,
             gayle_cfg: 0x0B,
+            pcmcia_reset: false,
+            pcmcia_card_status: None,
         };
 
         let snapshot = g.diagnostic_snapshot();
@@ -711,5 +1048,282 @@ mod tests {
         assert_eq!(snapshot.address_decode.local_address_mask, 0x000F_FFFF);
         assert_eq!(snapshot.address_decode.required_address_bits, 0x000A_0000);
         assert_eq!(snapshot.address_decode.ide_status_offset, 0x1C);
+    }
+
+    /// A card whose lines and memory the test controls directly.
+    #[derive(Default)]
+    struct ScriptedCard {
+        status: PcmciaCardStatus,
+        memory: std::collections::HashMap<(u8, u32), u8>,
+        reset: Vec<bool>,
+    }
+
+    const fn key(space: PcmciaSpace) -> u8 {
+        match space {
+            PcmciaSpace::CommonMemory => 0,
+            PcmciaSpace::AttributeMemory => 1,
+            PcmciaSpace::Io => 2,
+        }
+    }
+
+    impl ScriptedCard {
+        fn inserted() -> Self {
+            Self {
+                status: PcmciaCardStatus {
+                    card_detected: true,
+                    ..PcmciaCardStatus::default()
+                },
+                ..Self::default()
+            }
+        }
+    }
+
+    impl PcmciaCard for ScriptedCard {
+        fn status(&self) -> PcmciaCardStatus {
+            self.status
+        }
+
+        fn read_byte(&self, space: PcmciaSpace, offset: u32) -> u8 {
+            self.memory.get(&(key(space), offset)).copied().unwrap_or(0)
+        }
+
+        fn write_byte(&mut self, space: PcmciaSpace, offset: u32, val: u8) {
+            self.memory.insert((key(space), offset), val);
+        }
+
+        fn set_reset(&mut self, asserted: bool) {
+            self.reset.push(asserted);
+        }
+    }
+
+    const CS: u32 = 0x00DA_8000;
+    const IRQ: u32 = 0x00DA_9000;
+    const INT: u32 = 0x00DA_A000;
+
+    #[test]
+    fn pcmcia_windows_decode_at_both_edges() {
+        let space = |space, offset| Some(PcmciaWindow::Space { space, offset });
+        for (addr, expected) in [
+            (0x005F_FFFF, None),
+            (0x0060_0000, space(PcmciaSpace::CommonMemory, 0)),
+            (0x009F_FFFF, space(PcmciaSpace::CommonMemory, 0x003F_FFFF)),
+            (0x00A0_0000, space(PcmciaSpace::AttributeMemory, 0)),
+            (
+                0x00A1_FFFF,
+                space(PcmciaSpace::AttributeMemory, 0x0001_FFFF),
+            ),
+            (0x00A2_0000, space(PcmciaSpace::Io, 0)),
+            (0x00A3_FFFF, space(PcmciaSpace::Io, 0x0001_FFFF)),
+            (0x00A4_0000, Some(PcmciaWindow::Reset)),
+            (0x00A5_FFFF, Some(PcmciaWindow::Reset)),
+            (0x00A6_0000, None),
+            // Only 24 address bits reach the slot.
+            (0xFF60_0000, space(PcmciaSpace::CommonMemory, 0)),
+        ] {
+            assert_eq!(decode_pcmcia_window(addr), expected, "{addr:08X}");
+        }
+    }
+
+    #[test]
+    fn each_window_reaches_its_own_card_space_in_bytes_and_words() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        for (addr, val) in [
+            (PCMCIA_COMMON_START, 0x1234),
+            (PCMCIA_ATTR_START, 0x5678),
+            (PCMCIA_IO_START, 0x9ABC),
+        ] {
+            g.write_pcmcia_word(Some(&mut card), addr, val);
+            g.write_pcmcia(Some(&mut card), addr + 2, 0xDE);
+        }
+        for (addr, val) in [
+            (PCMCIA_COMMON_START, 0x1234),
+            (PCMCIA_ATTR_START, 0x5678),
+            (PCMCIA_IO_START, 0x9ABC),
+        ] {
+            assert_eq!(g.read_pcmcia_word(Some(&mut card), addr), val);
+            assert_eq!(g.read_pcmcia(Some(&mut card), addr), (val >> 8) as u8);
+            assert_eq!(g.read_pcmcia(Some(&mut card), addr + 1), val as u8);
+            assert_eq!(g.read_pcmcia(Some(&mut card), addr + 2), 0xDE);
+        }
+    }
+
+    #[test]
+    fn empty_disabled_and_undecoded_reads_return_the_placeholder() {
+        let mut g = Gayle::new();
+        assert_eq!(g.read_pcmcia(None, PCMCIA_COMMON_START), PCMCIA_OPEN_BUS);
+        assert_eq!(g.read_pcmcia_word(None, PCMCIA_COMMON_START), 0xFFFF);
+        g.write_pcmcia(None, PCMCIA_COMMON_START, 1);
+        g.write_pcmcia_word(None, PCMCIA_COMMON_START, 1);
+
+        let mut card = ScriptedCard::inserted();
+        assert_eq!(g.read_pcmcia(Some(&mut card), 0), PCMCIA_OPEN_BUS);
+        assert_eq!(g.read_pcmcia_word(Some(&mut card), 0), 0xFFFF);
+        g.write_pcmcia(Some(&mut card), 0, 1);
+        g.write_pcmcia_word(Some(&mut card), 0, 1);
+
+        g.write(CS, GAYLE_CS_DIS);
+        g.write_pcmcia(Some(&mut card), PCMCIA_COMMON_START, 1);
+        g.write_pcmcia_word(Some(&mut card), PCMCIA_COMMON_START, 1);
+        assert_eq!(
+            g.read_pcmcia(Some(&mut card), PCMCIA_COMMON_START),
+            PCMCIA_OPEN_BUS
+        );
+        assert_eq!(
+            g.read_pcmcia_word(Some(&mut card), PCMCIA_COMMON_START),
+            0xFFFF
+        );
+        assert!(card.memory.is_empty());
+    }
+
+    #[test]
+    fn writing_the_reset_window_holds_the_card_until_it_is_read() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        g.write_pcmcia(Some(&mut card), PCMCIA_COMMON_START, 0x42);
+
+        g.write_pcmcia(Some(&mut card), PCMCIA_RESET_START, 0);
+        assert!(g.pcmcia_reset_asserted());
+        g.write_pcmcia(Some(&mut card), PCMCIA_COMMON_START, 0x99);
+        assert_eq!(
+            g.read_pcmcia(Some(&mut card), PCMCIA_COMMON_START),
+            PCMCIA_OPEN_BUS
+        );
+
+        let _ = g.read_pcmcia(Some(&mut card), PCMCIA_RESET_START);
+        assert!(!g.pcmcia_reset_asserted());
+        assert_eq!(g.read_pcmcia(Some(&mut card), PCMCIA_COMMON_START), 0x42);
+
+        g.write_pcmcia_word(Some(&mut card), PCMCIA_RESET_START, 0);
+        assert!(g.pcmcia_reset_asserted());
+        let _ = g.read_pcmcia_word(Some(&mut card), PCMCIA_RESET_START);
+        assert!(!g.pcmcia_reset_asserted());
+        assert_eq!(card.reset, [true, false, true, false]);
+    }
+
+    /// Interrupt levels from the $DAA000 description: card detect is always
+    /// INT6, write enable always INT2, and the BVD and BSY lines are
+    /// programmable.
+    #[test]
+    fn each_line_raises_the_interrupt_level_the_specification_gives() {
+        for (line, level_bit, int2, int6) in [
+            (GAYLE_CS_CCDET, 0, false, true),
+            (GAYLE_CS_WR, 0, true, false),
+            (GAYLE_CS_BVD1, 0, true, false),
+            (GAYLE_CS_BVD1, GAYLE_INT_BVD_LEV, false, true),
+            (GAYLE_CS_BVD2, 0, true, false),
+            (GAYLE_CS_BVD2, GAYLE_INT_BVD_LEV, false, true),
+            (GAYLE_CS_BSY, 0, true, false),
+            (GAYLE_CS_BSY, GAYLE_INT_BSY_LEV, false, true),
+        ] {
+            let mut g = Gayle::new();
+            let mut card = ScriptedCard::inserted();
+            if line != GAYLE_CS_CCDET {
+                g.sync_pcmcia_card(Some(&card));
+                g.write(IRQ, 0);
+            }
+            card.status.battery_voltage_detect_1 = line == GAYLE_CS_BVD1;
+            card.status.battery_voltage_detect_2 = line == GAYLE_CS_BVD2;
+            card.status.writable = line == GAYLE_CS_WR;
+            card.status.irq_pending = line == GAYLE_CS_BSY;
+            g.sync_pcmcia_card(Some(&card));
+            assert_eq!(g.irq_register(), line);
+            assert!(!g.int2_pending() && !g.int6_pending(), "masked {line:02X}");
+
+            g.write(INT, line | level_bit);
+            assert_eq!(
+                (g.int2_pending(), g.int6_pending()),
+                (int2, int6),
+                "line {line:02X} level {level_bit:02X}"
+            );
+            g.write(IRQ, !line);
+            assert!(!g.int2_pending() && !g.int6_pending(), "acked {line:02X}");
+        }
+    }
+
+    #[test]
+    fn a_line_latches_a_change_in_both_directions() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        g.sync_pcmcia_card(Some(&card));
+        g.write(IRQ, 0);
+
+        for asserted in [true, false] {
+            card.status.irq_pending = asserted;
+            g.sync_pcmcia_card(Some(&card));
+            assert_eq!(g.read(CS) & GAYLE_CS_BSY != 0, asserted);
+            assert_eq!(g.read(IRQ), GAYLE_CS_BSY);
+            g.write(IRQ, 0);
+            g.sync_pcmcia_card(Some(&card));
+            assert_eq!(g.read(IRQ), 0, "a steady line is not a change");
+        }
+
+        g.sync_pcmcia_card(None);
+        assert_eq!(g.read(CS), 0);
+        assert_eq!(g.read(IRQ), GAYLE_CS_CCDET);
+    }
+
+    #[test]
+    fn disabling_the_slot_hides_its_lines_without_latching_a_change() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        card.status.writable = true;
+        g.sync_pcmcia_card(Some(&card));
+        g.write(IRQ, 0);
+
+        g.write(CS, GAYLE_CS_DIS);
+        assert_eq!(g.read(CS), GAYLE_CS_DIS);
+        card.status.irq_pending = true;
+        g.sync_pcmcia_card(Some(&card));
+        assert_eq!(g.read(IRQ), 0);
+
+        g.write(CS, 0);
+        let lines = GAYLE_CS_CCDET | GAYLE_CS_WR | GAYLE_CS_BSY;
+        assert_eq!(g.read(CS), lines);
+        assert_eq!(g.read(IRQ), lines);
+    }
+
+    #[test]
+    fn a_line_software_forces_reads_back_whatever_the_card_does() {
+        let mut g = Gayle::new();
+        g.sync_pcmcia_card(Some(&ScriptedCard::inserted()));
+        g.write(CS, GAYLE_CS_BVD1);
+        assert_eq!(g.read(CS), GAYLE_CS_CCDET | GAYLE_CS_BVD1);
+        g.sync_pcmcia_card(None);
+        assert_eq!(g.read(CS), GAYLE_CS_BVD1);
+        g.write(CS, 0);
+        assert_eq!(g.read(CS), 0);
+    }
+
+    #[test]
+    fn digital_audio_disconnects_bvd2_from_the_interrupts() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        g.sync_pcmcia_card(Some(&card));
+        g.write(CS, GAYLE_CS_DAEN);
+        g.write(IRQ, 0);
+        card.status.battery_voltage_detect_2 = true;
+        g.sync_pcmcia_card(Some(&card));
+        assert_eq!(g.read(CS) & GAYLE_CS_BVD2, GAYLE_CS_BVD2);
+        assert_eq!(g.read(IRQ), 0);
+    }
+
+    #[test]
+    fn diagnostic_snapshot_reports_the_attached_card() {
+        let mut g = Gayle::new();
+        let mut card = ScriptedCard::inserted();
+        card.status.common_memory_size_bytes = Some(0x0040_0000);
+        card.status.attribute_memory_size_bytes = Some(0x200);
+        card.status.io_space_size_bytes = Some(0x10);
+        g.sync_pcmcia_card(Some(&card));
+
+        let snapshot = g.diagnostic_snapshot();
+        assert_eq!(snapshot.registers.card_status, GAYLE_CS_CCDET);
+        assert!(snapshot.card_status.card_detected);
+        assert!(snapshot.pcmcia.backend_attached);
+        assert!(snapshot.pcmcia.reported_card_detected);
+        assert_eq!(snapshot.pcmcia.common_memory_size_bytes, Some(0x0040_0000));
+        assert_eq!(snapshot.pcmcia.attribute_memory_size_bytes, Some(0x200));
+        assert_eq!(snapshot.pcmcia.io_space_size_bytes, Some(0x10));
     }
 }

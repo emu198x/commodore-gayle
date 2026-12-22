@@ -26,6 +26,12 @@ that "Stage A".
   nibble of Configuration is kept.
 - **The A1200 address filter:** an address answers only when bits 17 and 19
   are both set. Anything else reads as `0` and ignores writes.
+- **The PCMCIA slot's side of a card.** Attach anything that implements
+  `PcmciaCard` and Gayle decodes common memory (`$600000-$9FFFFF`), attribute
+  memory (`$A00000-$A1FFFF`), I/O (`$A20000-$A3FFFF`) and card reset
+  (`$A40000-$A5FFFF`). It shows the card's lines in Card Status, latches a
+  change when one moves, and says whether INT2 or INT6 is due. The crate
+  contains no cards.
 - **A diagnostic snapshot** of all of the above, which reads state without
   changing it.
 
@@ -54,11 +60,13 @@ docs.rs.
 
 The crate has no `tests/` directory. Its tests are unit tests in
 [`src/lib.rs`](https://github.com/emu198x/commodore-gayle/blob/main/crates/emu198x-commodore-gayle/src/lib.rs).
-None of them says what it is compared with.
+Only the PCMCIA tests are compared with an outside source.
 
 | Area | Checked against |
 |---|---|
 | Control-register reset values and write behaviour, no-drive IDE reads and writes, the address filter, and the diagnostic snapshot | The tests' own expectations. No outside source is named. |
+| PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
+| PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |
 
 No test here compares the crate with a reference emulator or with a
 recording from a real Amiga.
@@ -79,22 +87,32 @@ These are places where I don't know that the crate is right.
 - **The no-drive STATUS value.** The source takes `$7F` from WinUAE's and
   FS-UAE's IDE controllers, which are implementations, not measurements of
   hardware. I have not checked it against a real A600 or A1200.
-- **What an empty PCMCIA slot reads.** The module documentation says `$FF`;
-  a test pins reads outside Gayle's address filter to 0. I don't know which
-  a real machine returns, or whether the two describe the same addresses.
-  ([emu198x#2664](https://github.com/emu198x/emu198x/issues/2664))
+- **What an empty PCMCIA slot reads.** The crate returns `$FF`, as a
+  placeholder. The 1991 specification gives those addresses to Zorro II when
+  no card is present, and WinUAE returns `0`. I have no measurement from a
+  real machine.
+  ([emu198x#2719](https://github.com/emu198x/emu198x/issues/2719))
+- **Whether the finished chip matches the 1991 specification.** It was written
+  before the A600 and A1200 shipped, and their memory map differs from the one
+  it gives.
+- **Which bit is BVD1 and which is BVD2.** The crate uses bit 5 for BVD1 and
+  bit 4 for BVD2, as WinUAE does. The 1991 specification has them the other
+  way round. I haven't checked a real machine.
 
 ## Not modelled
 
 - **IDE drives.** There is no drive behind the task-file registers.
   ([emu198x#102](https://github.com/emu198x/emu198x/issues/102))
-- **The PCMCIA slot.** There is no card backend, and the Card Status
-  register is plain read/write storage.
-  ([emu198x#43](https://github.com/emu198x/emu198x/issues/43))
+- **PCMCIA cards, and the machine's side of the slot.** No card backend is
+  included ([emu198x#2721](https://github.com/emu198x/emu198x/issues/2721)),
+  and the A600 and A1200 don't route the slot's addresses or interrupts here
+  yet ([emu198x#2720](https://github.com/emu198x/emu198x/issues/2720)).
+- **Reset or bus error when a card is inserted or removed.** Interrupt Request
+  bits 0 and 1 are stored but do nothing.
+- **Forced lines raising a change.** Writing `1` to a Card Status line makes it
+  read as asserted, but latches no change and raises no interrupt.
 - **Configuration register bits.** They are stored, but none has any
-  behaviour.
-- **Interrupt-enable bits 0 and 1.** They are stored, but assigned no
-  interrupt-source behaviour.
+  behaviour, including card reset when bits 0 and 1 are both set.
 
 ## Reporting a difference from real hardware
 
