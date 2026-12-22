@@ -436,6 +436,18 @@ pub struct GayleDiagnosticSnapshot {
     pub address_decode: GayleAddressDecodeDiagnosticSnapshot,
 }
 
+/// The four raw control registers in their original saved-state order.
+///
+/// Boards with register-only snapshots can serialize this value independently
+/// of attached device state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GayleRegisterState {
+    gayle_cs: u8,
+    gayle_irq: u8,
+    gayle_int: u8,
+    gayle_cfg: u8,
+}
+
 /// Gayle gate array state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gayle {
@@ -477,6 +489,29 @@ impl Gayle {
             pcmcia_card_status: None,
             ide: None,
             aga_id_shift: AGA_GAYLE_ID,
+        }
+    }
+
+    /// Capture the raw control registers for a register-only snapshot.
+    #[must_use]
+    pub const fn register_state(&self) -> GayleRegisterState {
+        GayleRegisterState {
+            gayle_cs: self.gayle_cs,
+            gayle_irq: self.gayle_irq,
+            gayle_int: self.gayle_int,
+            gayle_cfg: self.gayle_cfg,
+        }
+    }
+
+    /// Restore the control registers on a fresh Gayle without attached devices.
+    #[must_use]
+    pub fn from_register_state(state: GayleRegisterState) -> Self {
+        Self {
+            gayle_cs: state.gayle_cs,
+            gayle_irq: state.gayle_irq,
+            gayle_int: state.gayle_int,
+            gayle_cfg: state.gayle_cfg,
+            ..Self::new()
         }
     }
 
@@ -1020,6 +1055,30 @@ mod tests {
         assert_eq!(g.irq_register(), 0);
         assert_eq!(g.int_register(), 0);
         assert_eq!(g.cfg_register(), 0);
+    }
+
+    #[test]
+    fn register_state_preserves_raw_registers_without_device_state() {
+        let registers = GayleRegisterState {
+            gayle_cs: 0x10,
+            gayle_irq: 0x80,
+            gayle_int: 0x40,
+            gayle_cfg: 0x03,
+        };
+        let mut gayle = Gayle::from_register_state(registers);
+        gayle.pcmcia_reset = true;
+        gayle.pcmcia_card_status = Some(PcmciaCardStatus {
+            card_detected: true,
+            ..PcmciaCardStatus::default()
+        });
+        assert_ne!(gayle.card_status(), registers.gayle_cs);
+        assert_eq!(gayle.register_state(), registers);
+
+        let restored = Gayle::from_register_state(gayle.register_state());
+        assert_eq!(restored.register_state(), registers);
+        assert_eq!(restored.card_status(), registers.gayle_cs);
+        assert!(!restored.pcmcia_reset_asserted());
+        assert!(!restored.has_ide());
     }
 
     #[test]
