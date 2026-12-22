@@ -458,6 +458,22 @@ mod tests {
     }
 
     #[test]
+    fn a1200_gayle_identification_shifts_on_bus_reads_only() {
+        let mut gayle = drive();
+        let port = crate::AGA_GAYLE_ID_PORT;
+        gayle.write(port, 0);
+        let mut id = 0;
+        for _ in 0..8 {
+            assert_eq!(gayle.peek_bus_word(port), u16::from(gayle.read(port)) << 8);
+            id = (id << 1) | (gayle.read_bus(port) >> 7);
+        }
+        assert_eq!(id, 0xd1);
+        assert_eq!(gayle.read_bus(port), 0);
+        gayle.write_word(port, 0);
+        assert_eq!(gayle.read_bus_word(port), 0x8000);
+    }
+
+    #[test]
     fn identify_distinguishes_ata_status_from_gayles_irq_latch() {
         let mut gayle = drive();
         gayle.write(ENABLE, GAYLE_CS_IDE);

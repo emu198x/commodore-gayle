@@ -16,7 +16,8 @@ Gayle sits on the `$D80000-$DFFFFF` address range. This crate covers the
 IDE, interrupt and PCMCIA interfaces.
 
 - **IDE task-file registers** at `$DA0000-$DA3FFF`. The optional ATA device reads
-  a raw image using CHS or LBA28 and aborts write commands. With the bus empty, STATUS reads `$7F`, the other registers read `$FF`, word reads of
+  a raw image using CHS or LBA28 and aborts write commands. The attached
+  A1200 interface answers Kickstart’s Gayle ID probe at `$DE1000`. With the bus empty, STATUS reads `$7F`, the other registers read `$FF`, word reads of
   the data register return `$FFFF`, and writes are dropped.
 - **Four control registers** at `$DA8000-$DABFFF`: Card Status, Interrupt
   Request, Interrupt Enable and Configuration. They store what is written to
@@ -69,7 +70,8 @@ The crate has no `tests/` directory. Its tests are unit tests in
 | Area | Checked against |
 |---|---|
 | Control-register reset values and write behaviour, no-drive IDE reads and writes, the address filter, and the diagnostic snapshot | The tests' own expectations. No outside source is named. |
-| ATA task file, PIO reads, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and WinUAE’s A1200 register decode |
+| ATA task file, PIO reads, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and the A1200 register decode in WinUAE |
+| A1200 Gayle ID shift and reset | A1200 Kickstart 3.1 probe at `$DE1000` and WinUAE’s `gayle2_read` |
 | PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
 | PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |
 
