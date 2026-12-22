@@ -473,6 +473,10 @@ impl Ide {
         Some(&self.image)
     }
 
+    pub(crate) const fn is_writable(&self) -> bool {
+        self.writable
+    }
+
     pub(crate) const fn geometry(&self) -> IdeGeometry {
         self.geometry
     }
@@ -764,6 +768,7 @@ mod tests {
     #[test]
     fn write_multiple_interrupts_after_each_block_and_survives_restore() {
         let mut gayle = writable_drive();
+        assert!(!gayle.diagnostic_snapshot().ide.writes_discarded);
         gayle.write(ENABLE, GAYLE_CS_IDE);
         gayle.write(COUNT, 2);
         gayle.write(STATUS, 0xc6);

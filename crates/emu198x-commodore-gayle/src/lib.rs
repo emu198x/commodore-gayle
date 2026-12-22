@@ -362,7 +362,7 @@ pub struct GayleIdeDiagnosticSnapshot {
     pub media_size_bytes: Option<u64>,
     /// Attached-media byte position, absent while no drive backend exists.
     pub media_position_bytes: Option<u64>,
-    /// Whether task-file and DATA writes are discarded.
+    /// Whether ATA commands cannot write to the image.
     pub writes_discarded: bool,
 }
 
@@ -1067,7 +1067,7 @@ impl Gayle {
                     Some(ide) => ide.position(),
                     None => None,
                 },
-                writes_discarded: true,
+                writes_discarded: !matches!(&self.ide, Some(ide) if ide.is_writable()),
             },
             pcmcia: GaylePcmciaDiagnosticSnapshot {
                 backend_attached: self.pcmcia_card_status.is_some(),
