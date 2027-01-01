@@ -35,12 +35,17 @@ pub use ide::{IdeGeometry, InvalidIdeImage};
 
 // ── Gayle Card Status register bit definitions ────────────────────
 
-/// A1200 Gayle identification port. The 3.1 ROM samples bit 7 on each read.
+/// Gayle identification port. Kickstart samples bit 7 on each read, and
+/// starts `card.resource` only if the first four bits are `$D`. The ROMs of the
+/// A600 (2.05) and the A1200 (3.0 and 3.1) make the same test.
 pub const AGA_GAYLE_ID_PORT: u32 = 0x00DE_1000;
 
 // AA Gayle identification, most significant bit first (WinUAE gayle2_read;
 // the A1200 Kickstart 3.1 probe reads the first four bits at $DE1000).
 const AGA_GAYLE_ID: u8 = 0xd1;
+// The A600's Gayle, from the same function. Kickstart reads only the first
+// four bits, which are the same on both.
+const A600_GAYLE_ID: u8 = 0xd0;
 
 /// IDE interrupt active.
 pub const GAYLE_CS_IDE: u8 = 0x80;
@@ -496,8 +501,15 @@ pub struct Gayle {
     // Media and transport state are external to the existing snapshot schema.
     #[serde(skip)]
     ide: Option<ide::Ide>,
-    #[serde(skip)]
+    /// The identification that a write to the port starts again.
+    #[serde(skip, default = "aga_gayle_id")]
+    id: u8,
+    #[serde(skip, default = "aga_gayle_id")]
     aga_id_shift: u8,
+}
+
+const fn aga_gayle_id() -> u8 {
+    AGA_GAYLE_ID
 }
 
 impl Gayle {
@@ -512,8 +524,17 @@ impl Gayle {
             pcmcia_reset: false,
             pcmcia_card_status: None,
             ide: None,
+            id: AGA_GAYLE_ID,
             aga_id_shift: AGA_GAYLE_ID,
         }
+    }
+
+    /// Identify as the A600's Gayle instead of the A1200's.
+    #[must_use]
+    pub const fn for_a600(mut self) -> Self {
+        self.id = A600_GAYLE_ID;
+        self.aga_id_shift = A600_GAYLE_ID;
+        self
     }
 
     /// Capture the raw control registers for a register-only snapshot.
@@ -525,6 +546,18 @@ impl Gayle {
             gayle_int: self.gayle_int,
             gayle_cfg: self.gayle_cfg,
         }
+    }
+
+    /// The identification bits still to be read at [`AGA_GAYLE_ID_PORT`], for
+    /// a save. [`GayleIdeState`] holds them too, when a drive is attached.
+    #[must_use]
+    pub const fn id_register(&self) -> u8 {
+        self.aga_id_shift
+    }
+
+    /// Restore the bits that [`Self::id_register`] gave.
+    pub const fn restore_id_register(&mut self, bits: u8) {
+        self.aga_id_shift = bits;
     }
 
     /// Restore the control registers on a fresh Gayle without attached devices.
@@ -566,7 +599,7 @@ impl Gayle {
     ) -> Result<(), InvalidIdeImage> {
         self.ide = Some(ide::Ide::new(bytes, geometry, writable)?);
         self.gayle_irq &= !GAYLE_CS_IDE;
-        self.aga_id_shift = AGA_GAYLE_ID;
+        self.aga_id_shift = self.id;
         Ok(())
     }
 
@@ -598,7 +631,7 @@ impl Gayle {
             Some(_) => return Err(InvalidIdeImage),
             None => {
                 self.ide = None;
-                self.aga_id_shift = AGA_GAYLE_ID;
+                self.aga_id_shift = self.id;
             }
         }
         Ok(())
@@ -610,7 +643,12 @@ impl Gayle {
         if let Some(ide) = &mut ide {
             ide.power_cycle();
         }
-        *self = Self { ide, ..Self::new() };
+        *self = Self {
+            ide,
+            id: self.id,
+            aga_id_shift: self.id,
+            ..Self::new()
+        };
     }
 
     /// Whether an ATA device is attached.
@@ -632,7 +670,7 @@ impl Gayle {
 
     /// Read a byte on the CPU bus, acknowledging ATA Status on a live read.
     pub fn read_bus(&mut self, addr: u32) -> u8 {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+        if addr == AGA_GAYLE_ID_PORT {
             let bit = self.aga_id_shift & 0x80;
             self.aga_id_shift <<= 1;
             return bit;
@@ -647,7 +685,7 @@ impl Gayle {
 
     /// Read a word on the CPU bus, consuming one word from the ATA data port.
     pub fn read_bus_word(&mut self, addr: u32) -> u16 {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+        if addr == AGA_GAYLE_ID_PORT {
             return u16::from(self.read_bus(addr)) << 8;
         }
         if let Some(reg) = ide_register(addr)
@@ -666,7 +704,7 @@ impl Gayle {
     /// the A1200 Gayle filter return `0`.
     #[must_use]
     pub const fn read(&self, addr: u32) -> u8 {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+        if addr == AGA_GAYLE_ID_PORT {
             return self.aga_id_shift & 0x80;
         }
         let local = addr & 0x000F_FFFF;
@@ -707,7 +745,7 @@ impl Gayle {
     /// Use [`Self::peek_bus_word`] to inspect attached media data.
     #[must_use]
     pub const fn read_word(&self, addr: u32) -> u16 {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+        if addr == AGA_GAYLE_ID_PORT {
             return (self.read(addr) as u16) << 8;
         }
         let local = addr & 0x000F_FFFF;
@@ -742,8 +780,8 @@ impl Gayle {
 
     /// Write a byte to a Gayle-decoded address.
     pub fn write(&mut self, addr: u32, val: u8) {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
-            self.aga_id_shift = AGA_GAYLE_ID;
+        if addr == AGA_GAYLE_ID_PORT {
+            self.aga_id_shift = self.id;
             return;
         }
         let local = addr & 0x000F_FFFF;
@@ -780,7 +818,7 @@ impl Gayle {
 
     /// Write a 16-bit word to a Gayle-decoded address.
     pub fn write_word(&mut self, addr: u32, val: u16) {
-        if addr == AGA_GAYLE_ID_PORT && self.has_ide() {
+        if addr == AGA_GAYLE_ID_PORT {
             self.write(addr, 0);
             return;
         }
@@ -1177,6 +1215,36 @@ mod tests {
     fn ide_word_reads_return_open_bus_with_no_drive() {
         let g = Gayle::new();
         assert_eq!(g.read_word(0x00DA_0000), 0xFFFF);
+    }
+
+    /// Kickstart 2.05 looks for a card slot this way on an A600 with no drive.
+    #[test]
+    fn identification_needs_no_drive_and_survives_a_save() {
+        let mut g = Gayle::new();
+        g.write(AGA_GAYLE_ID_PORT, 0);
+        let nibble =
+            |g: &mut Gayle| (0..4).fold(0, |id, _| id << 1 | g.read_bus(AGA_GAYLE_ID_PORT) >> 7);
+        assert_eq!(nibble(&mut g), 0xD);
+
+        let mut restored = Gayle::from_register_state(g.register_state());
+        restored.restore_id_register(g.id_register());
+        assert_eq!(nibble(&mut restored), 0x1);
+        restored.reset();
+        assert_eq!(nibble(&mut restored), 0xD);
+    }
+
+    #[test]
+    fn an_a600_has_its_own_identification() {
+        let mut g = Gayle::new().for_a600();
+        for restart in [
+            |_: &mut Gayle| {},
+            |g: &mut Gayle| g.write(AGA_GAYLE_ID_PORT, 0),
+            Gayle::reset,
+        ] {
+            restart(&mut g);
+            let id = (0..8).fold(0_u8, |id, _| id << 1 | g.read_bus(AGA_GAYLE_ID_PORT) >> 7);
+            assert_eq!(id, 0xD0);
+        }
     }
 
     #[test]

@@ -26,6 +26,10 @@ IDE, interrupt and PCMCIA interfaces.
   nibble of Configuration is kept.
 - **The A1200 address filter:** an address answers only when bits 17 and 19
   are both set. Anything else reads as `0` and ignores writes.
+- **The identification port** at `$DE1000`, which Kickstart reads one bit at a
+  time. It answers with or without a drive, as an A1200's Gayle, or as an
+  A600's after `for_a600`. `id_register` and `restore_id_register` keep its
+  place in a save.
 - **The PCMCIA slot's side of a card.** Attach anything that implements
   `PcmciaCard` and Gayle decodes common memory (`$600000-$9FFFFF`), attribute
   memory (`$A00000-$A1FFFF`), I/O (`$A20000-$A3FFFF`) and card reset
@@ -39,8 +43,8 @@ The crate knows nothing about the rest of the machine. The caller supplies
 the clock and routes addresses to it.
 
 It models a single Gayle and makes no distinction between the A600 and the
-A1200 beyond the A1200 address filter above. I have not checked whether any
-revision behaves differently.
+A1200 beyond the identification and the A1200 address filter above. I have not
+checked whether any revision behaves differently.
 
 ## Using it
 
@@ -75,7 +79,7 @@ The crate has no `tests/` directory. Its tests are unit tests in
 |---|---|
 | Control-register reset values and write behaviour, no-drive IDE reads and writes, the address filter, and the diagnostic snapshot | The tests' own expectations. No outside source is named. |
 | ATA task file, PIO reads and writes, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and the A1200 register decode in WinUAE |
-| A1200 Gayle ID shift and reset | A1200 Kickstart 3.1 probe at `$DE1000` and WinUAE’s `gayle2_read` |
+| Gayle ID shift and reset | The probes at `$DE1000` in the A600's Kickstart 2.05 and the A1200's 3.0 and 3.1, and WinUAE’s `gayle2_read` |
 | PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
 | PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |
 
