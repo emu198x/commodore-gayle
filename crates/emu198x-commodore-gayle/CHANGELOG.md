@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.6...emu198x-commodore-gayle-v0.1.7) - 2027-01-02
+
+### Added
+
+- *(gayle)* add a CompactFlash card for the PCMCIA slot
+
 ## [0.1.6](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.5...emu198x-commodore-gayle-v0.1.6) - 2027-01-02
 
 ### Added
