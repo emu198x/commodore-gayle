@@ -1,7 +1,11 @@
 //! Single-device ATA PIO transport. The task file and command behavior
 //! follow T13/1153D, ATA/ATAPI-4 draft revision 18 (1998), §§7–9.
 
+mod compact_flash;
+
 use std::sync::Arc;
+
+pub use compact_flash::{CompactFlashCard, InvalidCompactFlashImage};
 
 const SECTOR_BYTES: usize = 512;
 const BSY: u8 = 0x80;
@@ -112,7 +116,12 @@ impl Ide {
         if !valid_image(geometry, bytes.len()) {
             return Err(InvalidIdeImage);
         }
-        Ok(Self {
+        Ok(Self::with_geometry(bytes, geometry, writable))
+    }
+
+    /// A drive whose geometry the caller has checked.
+    fn with_geometry(bytes: Vec<u8>, geometry: IdeGeometry, writable: bool) -> Self {
+        Self {
             image: bytes.into(),
             writable,
             geometry,
@@ -128,7 +137,7 @@ impl Ide {
             interrupt: false,
             pending: None,
             transfer: None,
-        })
+        }
     }
 
     pub(crate) const fn irq(&self) -> bool {
@@ -274,6 +283,27 @@ impl Ide {
             0xc5 if self.writable && self.multiple != 0 => self.start_write(self.multiple),
             0xe7 if self.writable => {} // Completed blocks already reside in the image.
             _ => self.fail(ABRT),
+        }
+    }
+
+    /// End a command that moves no data.
+    fn succeed(&mut self) {
+        self.status = READY;
+        self.error = 0;
+        self.interrupt = true;
+    }
+
+    /// End a command that only looks for its sectors: `count` of them, or one.
+    fn check_addresses(&mut self, count: bool) {
+        self.succeed();
+        let found = if count {
+            self.transfer_range().is_some()
+        } else {
+            self.lba()
+                .is_some_and(|lba| lba < self.image.len() / SECTOR_BYTES)
+        };
+        if !found {
+            self.fail(IDNF);
         }
     }
 
@@ -482,8 +512,12 @@ impl Ide {
     }
 
     pub(crate) fn valid_snapshot(&self) -> bool {
-        if !valid_image(self.geometry, self.image.len())
-            || !(1..=16).contains(&self.heads)
+        valid_image(self.geometry, self.image.len()) && self.valid_transport()
+    }
+
+    /// Whether the registers and any transfer fit the image.
+    fn valid_transport(&self) -> bool {
+        if !(1..=16).contains(&self.heads)
             || !(1..=63).contains(&self.sectors)
             || (self.multiple != 0
                 && (self.multiple > MAX_MULTIPLE || !self.multiple.is_power_of_two()))

@@ -28,10 +28,11 @@
 //!
 //! An optional ATA device serves raw sectors over the IDE task file.
 //! The board supplies service events and routes Gayle’s interrupt outputs.
+//! [`CompactFlashCard`] is the same device as a card for the PCMCIA slot.
 
 mod ide;
 
-pub use ide::{IdeGeometry, InvalidIdeImage};
+pub use ide::{CompactFlashCard, IdeGeometry, InvalidCompactFlashImage, InvalidIdeImage};
 
 // ── Gayle Card Status register bit definitions ────────────────────
 
@@ -225,6 +226,21 @@ pub trait PcmciaCard {
         self.write_byte(space, offset, (val >> 8) as u8);
         self.write_byte(space, offset.wrapping_add(1), val as u8);
     }
+
+    /// Read a byte as a CPU cycle does, with whatever that changes on the card.
+    /// A card whose reads change nothing needs only [`Self::read_byte`].
+    fn read_bus_byte(&mut self, space: PcmciaSpace, offset: u32) -> u8 {
+        self.read_byte(space, offset)
+    }
+
+    /// Read a word as a CPU cycle does, with whatever that changes on the card.
+    fn read_bus_word(&mut self, space: PcmciaSpace, offset: u32) -> u16 {
+        self.read_word(space, offset)
+    }
+
+    /// Carry on with anything the card is doing. The board calls this from its
+    /// clock. Register accesses take no time of their own.
+    fn service(&mut self) {}
 
     /// Notify the card when Gayle's PCMCIA reset signal is asserted or released.
     fn set_reset(&mut self, asserted: bool) {
@@ -899,7 +915,7 @@ impl Gayle {
                 if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
                     return PCMCIA_OPEN_BUS;
                 }
-                card.map_or(PCMCIA_OPEN_BUS, |c| c.read_byte(space, offset))
+                card.map_or(PCMCIA_OPEN_BUS, |c| c.read_bus_byte(space, offset))
             }
             None => PCMCIA_OPEN_BUS,
         }
@@ -919,7 +935,7 @@ impl Gayle {
                 if self.pcmcia_reset || self.gayle_cs & GAYLE_CS_DIS != 0 {
                     return 0xFFFF;
                 }
-                card.map_or(0xFFFF, |c| c.read_word(space, offset))
+                card.map_or(0xFFFF, |c| c.read_bus_word(space, offset))
             }
             None => 0xFFFF,
         }

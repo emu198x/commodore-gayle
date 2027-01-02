@@ -34,8 +34,12 @@ IDE, interrupt and PCMCIA interfaces.
   `PcmciaCard` and Gayle decodes common memory (`$600000-$9FFFFF`), attribute
   memory (`$A00000-$A1FFFF`), I/O (`$A20000-$A3FFFF`) and card reset
   (`$A40000-$A5FFFF`). It shows the card's lines in Card Status, latches a
-  change when one moves, and says whether INT2 or INT6 is due. The crate
-  contains no cards.
+  change when one moves, and says whether INT2 or INT6 is due.
+- **A CompactFlash storage card**, `CompactFlashCard`, for that slot. It holds a
+  raw image of a whole card, up to 128 GiB. It describes itself in attribute
+  memory, has the four standard configurations (in memory, in any 16 bytes of
+  I/O, and at a PC's two disk addresses), and gives level or pulse interrupts.
+  Unless it is made writable, it aborts every command that would change it.
 - **A diagnostic snapshot** of all of the above, which reads state without
   changing it.
 
@@ -67,6 +71,11 @@ mounted drive in a board save state, capture `ide_state` alongside
 `register_state` and restore both. Gayle's existing serialized control state
 has its original layout.
 
+For a CompactFlash card, pass a `CompactFlashCard` to `read_pcmcia`,
+`read_pcmcia_word`, `write_pcmcia` and `write_pcmcia_word`. On each board clock,
+show its lines to Gayle with `sync_pcmcia_card`, then call its `service`. It
+serializes whole, contents included.
+
 The [API documentation](https://docs.rs/emu198x-commodore-gayle) is on
 docs.rs.
 
@@ -81,6 +90,8 @@ The crate has no `tests/` directory. Its tests are unit tests in
 | ATA task file, PIO reads and writes, reset and interrupt acknowledgement | T13/1153D, *ATA/ATAPI-4*, draft revision 18 (1998), §§7–9 and the A1200 register decode in WinUAE |
 | Gayle ID shift and reset | The probes at `$DE1000` in the A600's Kickstart 2.05 and the A1200's 3.0 and 3.1, and WinUAE’s `gayle2_read` |
 | PCMCIA status lines, change bits, slot disable, digital audio and interrupt levels, using a scripted card | Section 19 of Commodore's *GAYLE Specification, Gate array for A300/A500+* (10 July 1991) |
+| CompactFlash configurations, configuration registers, interrupt modes, resets, task file, commands and error codes | CompactFlash Association, *CF+ and CompactFlash Specification*, revision 2.0 (2003), sections 4 and 6 |
+| The card's description of itself | SanDisk, *CompactFlash Memory Card Product Manual* (1998), section 7. The maker's own tuples and the 3.3 V entries are left out |
 | PCMCIA window addresses, and card reset set by a write and cleared by a read | The A1200's memory map and WinUAE's `gayle.cpp`. The 1991 specification has an earlier map. |
 
 No test here compares the crate with a reference emulator or with a
@@ -110,6 +121,11 @@ These are places where I don't know that the crate is right.
 - **Whether the finished chip matches the 1991 specification.** It was written
   before the A600 and A1200 shipped, and their memory map differs from the one
   it gives.
+- **How long a CompactFlash card takes.** Each command finishes at the next
+  `service`, which no real card does.
+- **What a CompactFlash card leaves open.** An erased sector reads `$FF`, and
+  attribute memory past the description reads `$FF`. The specification gives no
+  value for either. The card answers nowhere in a reserved configuration.
 - **Which bit is BVD1 and which is BVD2.** The crate uses bit 5 for BVD1 and
   bit 4 for BVD2, as WinUAE does. The 1991 specification has them the other
   way round. I haven't checked a real machine.
@@ -119,10 +135,12 @@ These are places where I don't know that the crate is right.
 - **IDE drive features.** Writable media, a second device, ATAPI, DMA, and
   physical disk latency.
   ([emu198x#102](https://github.com/emu198x/emu198x/issues/102))
-- **PCMCIA cards, and the machine's side of the slot.** No card backend is
-  included ([emu198x#2721](https://github.com/emu198x/emu198x/issues/2721)),
-  and the A600 and A1200 don't route the slot's addresses or interrupts here
-  yet ([emu198x#2720](https://github.com/emu198x/emu198x/issues/2720)).
+- **Other PCMCIA cards, and the machine's side of the slot.** Emu198x has the
+  A600 and A1200 boards, and a RAM card, in its own repository.
+- **Some CompactFlash features.** DMA, CF+ I/O cards, a second card as drive 1,
+  and six commands that the card aborts: Format Track (`$50`), Translate Sector
+  (`$87`), Read Buffer (`$E4`), Write Buffer (`$E8`), Set Features (`$EF`) and
+  Wear Level (`$F5`).
 - **Reset or bus error when a card is inserted or removed.** Interrupt Request
   bits 0 and 1 are stored but do nothing.
 - **Forced lines raising a change.** Writing `1` to a Card Status line makes it
