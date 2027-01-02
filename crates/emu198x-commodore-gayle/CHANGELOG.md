@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.5...emu198x-commodore-gayle-v0.1.6) - 2027-01-02
+
+### Added
+
+- identify Gayle to Kickstart without a drive
+
 ## [0.1.5](https://github.com/emu198x/commodore-gayle/compare/emu198x-commodore-gayle-v0.1.4...emu198x-commodore-gayle-v0.1.5) - 2026-12-22
 
 ### Added
